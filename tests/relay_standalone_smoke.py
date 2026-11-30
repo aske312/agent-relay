@@ -203,11 +203,11 @@ if sys.argv[1] in ('restart', 'disable'):
                         headers={'Authorization':'Bearer '+connection['token'],'If-Match':str(current['revision']),'Content-Type':'application/json'})
         with urlopen(command,context=context,timeout=8) as response: result=json.load(response)
         assert result['state']=='applied' and result['observed_enabled'] is enabled
-    active=socket.create_connection(('8.8.8.8',20001),timeout=5)
+    active=socket.create_connection(('127.0.0.1',20001),timeout=5)
     active.sendall(b'before'); assert active.recv(6)==b'before'
     switch(False,'a'*32)
     assert active.recv(1)==b'';active.close()
-    try: socket.create_connection(('8.8.8.8',20001),timeout=2)
+    try: socket.create_connection(('127.0.0.1',20001),timeout=2)
     except OSError: pass
     else: raise AssertionError('Disabled Agent still accepts client traffic')
     before = {name: (config_root / name).read_bytes() for name in ('token', 'server.crt', 'server.key')}
@@ -220,7 +220,7 @@ if sys.argv[1] in ('restart', 'disable'):
     assert state.read_bytes() == saved_routes
     with urlopen(request,context=context,timeout=5) as response: assert json.load(response)['enabled'] is False
     switch(True,'b'*32)
-    with socket.create_connection(('8.8.8.8',20001),timeout=5) as restored:
+    with socket.create_connection(('127.0.0.1',20001),timeout=5) as restored:
         restored.sendall(b'after');assert restored.recv(5)==b'after'
     saved_routes=state.read_bytes()
     Path('/etc/caddy/Caddyfile').write_text('changed.example {\n respond "ok"\n}\n')
