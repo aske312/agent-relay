@@ -164,7 +164,7 @@ async def connect_request(reader, writer, config):
         raise SecurityError('TCP ingress authentication or destination rejected') from None
 
 
-VERSION = '1.6.7'
+VERSION = '1.6.8'
 CONFIG_DIR = Path('/etc/vps-control-relay-agent')
 STATE_DIR = Path('/var/lib/vps-control-relay-agent')
 API_PORT = 9443
@@ -1572,7 +1572,8 @@ class PrivateTransport:
         value = json.loads((folder/'request.json').read_text())
         status = json.loads((folder/'status.json').read_text()) if (folder/'status.json').exists() else {'state': 'preparing'}
         return {'generation': identity, 'transport': 'hysteria2', 'listen_port': value['listen_port'],
-                'state': status['state'], 'error': status.get('error'), 'restarts': status.get('restarts', 0)}
+                'state': status['state'] if self.agent.enabled else 'disabled',
+                'error': status.get('error') if self.agent.enabled else None, 'restarts': status.get('restarts', 0)}
 
     def validate(self, identity, value):
         required = {'schema', 'transport', 'generation', 'relay_ip', 'listen_port', 'ingress_password',
@@ -1693,6 +1694,7 @@ class PrivateTransport:
                 except asyncio.TimeoutError: process.kill();await process.wait()
 
     def start(self, identity):
+        if not self.agent.enabled: return
         if identity not in self.tasks or self.tasks[identity].done():
             atomic_json(self.root/identity/'status.json', {'state': 'preparing'})
             self.tasks[identity] = asyncio.create_task(self.launch(identity))
@@ -1727,6 +1729,8 @@ class PrivateTransport:
         if method == 'PUT' and existing:
             if existing != body: raise RelayError('Protected generation already exists', 409)
             return self.status(identity)
+        if method == 'PUT' and not self.agent.enabled:
+            raise RelayError('Relay forwarding is disabled', 409)
         if method == 'DELETE' and not existing:
             if not self.retired(identity): self.agent.save(self.agent.configs())
             self.retire(identity)
@@ -1766,6 +1770,8 @@ class Agent:
         self.buffer_budget.headroom = lambda: self.limits['memory_budget_bytes'] - self.session_budget.memory_used
         self.routes, self.failed = {}, {}
         self.revision = 0
+        self.enabled = True
+        self.activation_receipts = {}
         self.lock = asyncio.Lock()
         self.http_connections = 0
         self.measurements = {}
@@ -1793,10 +1799,14 @@ class Agent:
         config['own_ips'] = list(set(config.get('own_ips', []) + inventory['ipv4'] + inventory['ipv6']))
         return config
 
-    def save(self, configs):
+    def save(self, configs, *, enabled=None, receipts=None):
         revision = self.revision + 1
-        atomic_json(self.state_dir / 'routes.json', {'revision': revision, 'items': configs})
+        enabled = self.enabled if enabled is None else enabled
+        receipts = self.activation_receipts if receipts is None else receipts
+        atomic_json(self.state_dir / 'routes.json', {'revision': revision, 'items': configs,
+                                                   'enabled': enabled, 'activations': receipts})
         self.revision = revision
+        self.enabled, self.activation_receipts = enabled, receipts
 
     def configs(self):
         return [route.config for route in self.routes.values()] + [item['config'] for item in self.failed.values()]
@@ -1806,16 +1816,100 @@ class Agent:
         if not path.exists(): return
         stored = json.loads(path.read_text())
         self.revision = stored['revision']
+        self.enabled = stored.get('enabled', True)
+        self.activation_receipts = stored.get('activations', {})
+        if type(self.enabled) is not bool or not isinstance(self.activation_receipts, dict) or len(self.activation_receipts)>128:
+            raise RelayError('Invalid saved activation state')
+        for identity, value in self.activation_receipts.items():
+            if (not re.fullmatch(r'[0-9a-f]{32}', identity) or not isinstance(value, dict)
+                    or set(value) != {'id', 'enabled', 'observed_enabled', 'state', 'revision'}
+                    or value['id'] != identity or type(value['enabled']) is not bool
+                    or type(value['observed_enabled']) is not bool or type(value['revision']) is not int
+                    or not 0 <= value['revision'] <= self.revision or value['state'] not in ('pending','applied','failed')):
+                raise RelayError('Invalid saved activation receipt')
+        interrupted = any(value['state']=='pending' for value in self.activation_receipts.values())
+        if interrupted: self.enabled = False
         if len(stored['items']) > MAX_ROUTES: raise RelayError('Too many persisted routes')
         for config in stored['items']:
             route_id = config['id']
             config = validate_route(route_id, {k: v for k, v in config.items() if k != 'id'}, self.settings()['own_ips'])
             route = self.make_route(config)
             try:
-                await route.start()
+                if self.enabled: await route.start()
                 self.routes[route_id] = route
             except OSError:
                 self.failed[route_id] = {'config': config, 'error': 'Listener unavailable; check port conflicts'}
+        if interrupted:
+            receipts = {key: {**value, 'state':'failed', 'observed_enabled':False, 'revision':self.revision+1}
+                        if value['state']=='pending' else value for key,value in self.activation_receipts.items()}
+            self.save(self.configs(), enabled=False, receipts=receipts)
+
+    def route_inventory(self):
+        items = [route.status() for route in self.routes.values()] + [
+            {**public_route(item['config']), 'state':'failed', 'error':item['error'], 'target_verified':False}
+            for item in self.failed.values()]
+        if not self.enabled:
+            items = [{**item, 'state':'disabled', 'sessions':0} for item in items]
+        return items
+
+    async def suspend_forwarding(self):
+        for item in self.measurements.values(): item.close()
+        results = await asyncio.gather(*(route.close() for route in self.routes.values()),
+                                       self.private_transport.close(), return_exceptions=True)
+        await asyncio.sleep(0)  # Complete scheduled UDP transport closes before acknowledging.
+        if any(isinstance(result, BaseException) for result in results):
+            raise RelayError('Relay forwarding shutdown was not confirmed', 503)
+
+    async def resume_forwarding(self, configs):
+        routes = {config['id']:self.make_route(config) for config in configs}
+        self.routes, self.failed = routes, {}
+        # The persisted intent stays disabled until every listener has been restored.
+        self.enabled = True
+        for route in self.routes.values():
+            await route.start()
+        await self.private_transport.restore()
+        generations = self.private_transport.records()
+        deadline = time.monotonic()+5
+        while generations:
+            states = [self.private_transport.status(identity)['state'] for identity in generations]
+            if all(state=='listening' for state in states): break
+            if any(state not in ('preparing','listening') for state in states) or time.monotonic()>=deadline:
+                raise RelayError('Protected transport restoration was not confirmed', 503)
+            await asyncio.sleep(.05)
+
+    async def activation_request(self, method, identity, headers, body):
+        previous = self.activation_receipts.get(identity)
+        if method=='GET':
+            if previous is None: raise RelayError('Activation operation not found', 404)
+            return dict(previous)
+        if not isinstance(body, dict) or set(body)!={'enabled'} or type(body['enabled']) is not bool:
+            raise RelayError('Expected an enabled boolean', 422)
+        if previous is not None:
+            if previous['enabled']!=body['enabled']: raise RelayError('Activation identity changed', 409)
+            return dict(previous)
+        if 'if-match' not in headers: raise RelayError('If-Match revision is required', 428)
+        if headers['if-match']!=str(self.revision): raise RelayError('Revision changed; read status again', 409)
+        configs = self.configs()
+        receipts = dict(list(self.activation_receipts.items())[-127:])
+        pending = {'id':identity, 'enabled':body['enabled'], 'observed_enabled':False,
+                   'state':'pending', 'revision':self.revision+1}
+        receipts[identity] = pending
+        # Persist the exact operation before closing sockets. Restarting an interrupted
+        # operation must leave traffic off; a lost acknowledgement never replays it.
+        self.save(configs, enabled=False, receipts=receipts)
+        state = 'applied'
+        try:
+            await self.suspend_forwarding()
+            if body['enabled']: await self.resume_forwarding(configs)
+            result = {**pending, 'observed_enabled':self.enabled, 'state':state, 'revision':self.revision+1}
+            self.save(configs, receipts={**self.activation_receipts, identity:result})
+        except BaseException as exc:
+            self.enabled = False
+            await asyncio.shield(self.suspend_forwarding())
+            result = {**pending, 'observed_enabled':False, 'state':'failed', 'revision':self.revision+1}
+            self.save(configs, enabled=False, receipts={**self.activation_receipts, identity:result})
+            if not isinstance(exc, Exception): raise
+        return dict(result)
 
     def authorize(self, headers):
         token = headers.get('authorization', '')
@@ -1836,19 +1930,23 @@ class Agent:
                 try: return self.security.bind(peer, body)
                 except (SecurityError, ValueError) as exc: raise RelayError(str(exc), getattr(exc, 'status', 422)) from None
         if method == 'GET' and path == '/v1/status':
-            return {'api_version': 1, 'version': VERSION, 'revision': self.revision, 'routes': len(self.routes),
-                    'failed_routes': len(self.failed), 'transports': ['tcp', 'udp'], 'address_family': 'ipv4',
+            return {'api_version': 1, 'version': VERSION, 'revision': self.revision,
+                    'routes': len(self.routes) if self.enabled else len(self.configs()), 'enabled':self.enabled,
+                    'failed_routes': len(self.failed) if self.enabled else 0, 'transports': ['tcp', 'udp'], 'address_family': 'ipv4',
                     'listen_ports': {'min': PORT_MIN, 'max': PORT_MAX}, 'max_routes': MAX_ROUTES,
                     'addresses': read_inventory(self.config_dir, self.settings()),
                     'updates': self.update_status(),
-                    'capabilities': ['udp-measurement-v1', 'manual-update-v1', 'private-transport-v1', 'interval-diagnostics-v1', 'controller-binding-v1', 'authenticated-tcp-v1'],
+                    'capabilities': ['udp-measurement-v1', 'manual-update-v1', 'private-transport-v1', 'interval-diagnostics-v1', 'controller-binding-v1', 'authenticated-tcp-v1', 'activation-v1'],
                     'security': self.security.snapshot(self.configs()),
                     'limits': dict(self.limits),
                     'address_checks': self.address_checks(),
                     'client_address_families': ['ipv4', 'ipv6'] if self.listen_host == '::' else ['ipv4']}
         if method == 'GET' and path == '/v1/routes':
-            return {'revision': self.revision, 'private_ingress_ports': self.private_transport.ports(), 'reserved_udp_ports': sorted(item.port for item in self.measurements.values() if not item.closed), 'items': [route.status() for route in self.routes.values()] +
-                    [{**public_route(item['config']), 'state': 'failed', 'error': item['error'], 'target_verified': False} for item in self.failed.values()]}
+            return {'revision': self.revision, 'private_ingress_ports': self.private_transport.ports(), 'reserved_udp_ports': sorted(item.port for item in self.measurements.values() if not item.closed), 'items': self.route_inventory()}
+        activation = re.fullmatch(r'/v1/activation/([0-9a-f]{32})', path)
+        if activation and method in ('GET','PUT'):
+            async with self.lock:
+                return await self.activation_request(method, activation[1], headers, body)
         update = re.fullmatch(r'/v1/updates/([0-9a-f]{32})', path)
         if update and method in ('PUT', 'GET'):
             async with self.lock:
@@ -1870,7 +1968,8 @@ class Agent:
             if method == 'PUT':
                 config = validate_route(route_id, body, self.settings()['own_ips'])
                 if existing and config == existing.config:
-                    return {'revision': self.revision, 'item': existing.status()}
+                    return {'revision': self.revision, 'item': next(item for item in self.route_inventory() if item['id']==route_id)}
+                if not self.enabled: raise RelayError('Relay forwarding is disabled', 409)
                 if existing or failed: raise RelayError('Route id already exists; delete before replacing', 409)
                 try: self.security.authorize_route(config)
                 except SecurityError as exc: raise RelayError(str(exc), exc.status) from None
@@ -1964,6 +2063,7 @@ class Agent:
             if not existing: raise RelayError('Measurement unavailable', 404)
             return existing.status()
         if method != 'PUT': raise RelayError('Not found', 404)
+        if not self.enabled: raise RelayError('Relay forwarding is disabled', 409)
         try: settings = validate_measurement(identity, body, self.settings()['own_ips'])
         except (ValueError, TypeError, KeyError): raise RelayError('Invalid measurement settings') from None
         if existing:

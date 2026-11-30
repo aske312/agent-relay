@@ -6,11 +6,14 @@ import os
 from pathlib import Path
 import shutil
 import ssl
+import socket
+import socketserver
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import threading
 from urllib.request import Request, urlopen
 
 
@@ -176,6 +179,14 @@ if sys.argv[1] in ('restart', 'disable'):
     assert pair('8.8.8.8') == 403
     assert pair('1.1.1.1') == 200
     assert pair('1.1.1.1') == 200
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            try:
+                while data := self.request.recv(65536): self.request.sendall(data)
+            except OSError: pass
+    origin = socketserver.ThreadingTCPServer(('1.1.1.1', 443), Echo)
+    origin.daemon_threads = True
+    threading.Thread(target=origin.serve_forever, daemon=True).start()
     denied = HTTPSConnection('127.0.0.1', expected_port, context=context, timeout=5, source_address=('8.8.4.4', 0))
     try:
         denied.connect()
@@ -185,6 +196,20 @@ if sys.argv[1] in ('restart', 'disable'):
     create = Request(f'https://127.0.0.1:{expected_port}/v1/routes/smoke', data=json.dumps(route).encode(), method='PUT',
         headers={'Authorization': 'Bearer ' + connection['token'], 'If-Match': '0', 'Content-Type': 'application/json'})
     with urlopen(create, context=context, timeout=5) as response: assert response.status == 200
+    def switch(enabled, identity):
+        with urlopen(request, context=context, timeout=5) as response: current=json.load(response)
+        command=Request(f'https://127.0.0.1:{expected_port}/v1/activation/'+identity,
+                        data=json.dumps({'enabled':enabled}).encode(),method='PUT',
+                        headers={'Authorization':'Bearer '+connection['token'],'If-Match':str(current['revision']),'Content-Type':'application/json'})
+        with urlopen(command,context=context,timeout=8) as response: result=json.load(response)
+        assert result['state']=='applied' and result['observed_enabled'] is enabled
+    active=socket.create_connection(('8.8.8.8',20001),timeout=5)
+    active.sendall(b'before'); assert active.recv(6)==b'before'
+    switch(False,'a'*32)
+    assert active.recv(1)==b'';active.close()
+    try: socket.create_connection(('8.8.8.8',20001),timeout=2)
+    except OSError: pass
+    else: raise AssertionError('Disabled Agent still accepts client traffic')
     before = {name: (config_root / name).read_bytes() for name in ('token', 'server.crt', 'server.key')}
     state = Path('/var/lib/vps-control-relay-agent/routes.json')
     saved_routes = state.read_bytes()
@@ -193,6 +218,11 @@ if sys.argv[1] in ('restart', 'disable'):
     run('bash', bootstrap, *arguments, '--public-ip', '8.8.8.8')
     assert all((config_root / name).read_bytes() == value for name, value in before.items())
     assert state.read_bytes() == saved_routes
+    with urlopen(request,context=context,timeout=5) as response: assert json.load(response)['enabled'] is False
+    switch(True,'b'*32)
+    with socket.create_connection(('8.8.8.8',20001),timeout=5) as restored:
+        restored.sendall(b'after');assert restored.recv(5)==b'after'
+    saved_routes=state.read_bytes()
     Path('/etc/caddy/Caddyfile').write_text('changed.example {\n respond "ok"\n}\n')
     Path('/etc/hosts').write_text('127.0.0.1 localhost\n::1 localhost\n8.8.8.8 manual.example edge.example changed.example\n')
     transport_root = Path('/var/lib/vps-control')
@@ -214,6 +244,7 @@ if sys.argv[1] in ('restart', 'disable'):
         with urlopen(request, context=context, timeout=5) as response: assert json.load(response)['routes'] == 1
         Path('/etc/vps-control.env').unlink()
     assert not Path('/opt/vps-control').exists()
+    origin.shutdown();origin.server_close()
     assert {path.name for path in Path('/etc/systemd/system').glob('*.service')} == {'vps-control-relay-agent.service', 'vps-control-relay-addresses.service', 'vps-control-relay-update.service', 'vps-control-relay-diagnostics.service'}
     assert json.loads((config_root/'updates.json').read_text()) == {'enabled': False}
     assert Path('/etc/systemd/system/vps-control-relay-update.timer').is_file()

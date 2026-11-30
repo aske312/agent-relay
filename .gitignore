@@ -16,6 +16,7 @@
 !/tests/relay_agent_test.py
 !/tests/relay_diagnostics_test.py
 !/tests/relay_security_test.py
+!/tests/relay_activation_test.py
 !/tests/relay_update_test.py
 !/tests/relay_update_smoke.py
 !/tests/relay_systemd_smoke.py

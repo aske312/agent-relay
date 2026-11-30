@@ -30,6 +30,9 @@ def main():
         config = root/'config'; config.mkdir(mode=0o755)
         state = root/'state'; state.mkdir(mode=0o700)
         user = pwd.getpwnam('nobody'); os.chown(state, user.pw_uid, user.pw_gid)
+        disabled_state=json.dumps({'revision':1,'items':[],'enabled':False,'activations':{}}).encode()
+        (state/'routes.json').write_bytes(disabled_state)
+        os.chmod(state/'routes.json',0o600);os.chown(state/'routes.json',user.pw_uid,user.pw_gid)
         (config/'config.json').write_text(json.dumps({'token_sha256':hashlib.sha256(b'fixture-token').hexdigest(),'own_ips':['8.8.8.8']}))
         os.chown(config/'config.json',0,user.pw_gid)
         (config/'updates.json').write_text('{"enabled":false}')
@@ -53,7 +56,7 @@ def main():
         wrapper = root/'worker.py'
         wrapper.write_text('import sys,json\nfrom pathlib import Path\nsys.path.insert(0,'+repr(str(library))+')\nimport update\nupdate.ROOT=Path('+repr(str(config))+')\nupdate.STATE=Path('+repr(str(state))+')\nupdate.fetch=lambda url,limit: Path('+repr(str(root))+',"release.json" if url==update.RELEASE else "release.tar.gz").read_bytes()\nupdate.main()\n')
         submit = root/'submit.py'
-        submit.write_text('import sys,asyncio\nfrom pathlib import Path\nsys.path.insert(0,'+repr(str(runtime))+')\nfrom agent import Agent\nagent=Agent(Path('+repr(str(config))+'),Path('+repr(str(state))+'),"127.0.0.1")\nasyncio.run(agent.dispatch("PUT","/v1/updates/'+('a'*32)+'",{"authorization":"Bearer fixture-token"},'+repr({'version':'9.0.0','digest':digest})+'))\n')
+        submit.write_text('import sys,asyncio\nfrom pathlib import Path\nsys.path.insert(0,'+repr(str(runtime))+')\nfrom agent import Agent\nagent=Agent(Path('+repr(str(config))+'),Path('+repr(str(state))+'),"127.0.0.1")\nasyncio.run(agent.restore())\nassert agent.enabled is False\nasyncio.run(agent.dispatch("PUT","/v1/updates/'+('a'*32)+'",{"authorization":"Bearer fixture-token"},'+repr({'version':'9.0.0','digest':digest})+'))\n')
         service = Path('/run/systemd/system')/(unit+'.service')
         watcher = service.with_suffix('.path')
         try:
@@ -74,6 +77,7 @@ def main():
             assert not (state/'update-request.json').exists()
             assert marker.read_text().splitlines()==['installed']
             assert json.loads((config/'updates.json').read_text())=={'enabled':False}
+            assert (state/'routes.json').read_bytes()==disabled_state
             print('Authenticated unprivileged request -> real systemd.path -> root updater: OK; replay: no install')
         finally:
             subprocess.run(['systemctl','stop',unit+'.path',unit+'.service'],capture_output=True)
