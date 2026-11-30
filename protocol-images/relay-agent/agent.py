@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import secrets
 import ipaddress
 import json
 import os
@@ -15,6 +16,11 @@ import ssl
 import tempfile
 import time
 import stat
+import sys
+import gc
+import heapq
+import itertools
+import tracemalloc
 from datetime import datetime, timedelta, timezone
 from addresses import read_inventory, dual_stack_available, fresh_checks, read_json
 import struct
@@ -158,7 +164,7 @@ async def connect_request(reader, writer, config):
         raise SecurityError('TCP ingress authentication or destination rejected') from None
 
 
-VERSION = '1.6.4'
+VERSION = '1.6.7'
 CONFIG_DIR = Path('/etc/vps-control-relay-agent')
 STATE_DIR = Path('/var/lib/vps-control-relay-agent')
 API_PORT = 9443
@@ -172,10 +178,207 @@ UDP_MIN_RECEIVE_BUFFER = 64 * 1024
 UDP_SESSION_IDLE_TIMEOUT = 60
 
 
+def route_reference(key, config):
+    """Keyed opaque generation ID; never hash low-entropy addresses on their own."""
+    generation = [config.get(k) for k in ('id', 'transport', 'listen_port', 'target_ip', 'target_port')]
+    generation.append(config.get('auth', {}).get('credential_id'))
+    body = b'relay-diagnostic-route-v1\0' + json.dumps(generation, separators=(',', ':')).encode()
+    return hmac.new(key, body, hashlib.sha256).hexdigest()[:32]
+
+
+SESSION_NUMBERS = {'age_seconds', 'sent_bytes', 'received_bytes', 'reserved_bytes',
+                   'client_read_buffer_bytes', 'upstream_read_buffer_bytes',
+                   'client_write_buffer_bytes', 'upstream_write_buffer_bytes'}
+for _side in ('client', 'upstream'):
+    SESSION_NUMBERS.update(_side+'_'+name for name in ('tls_incoming_bytes', 'tls_outgoing_bytes',
+        'tls_backlog_bytes', 'tls_backlog_items', 'tls_read_buffer_bytes', 'tls_state', 'tls_app_state',
+        'tls_reading_paused', 'tls_writing_paused', 'transport_read_paused', 'transport_closing',
+        'read_error_code', 'read_error_traceback_frames'))
+SESSION_PHASES = {'admitted', 'authenticating', 'connecting', 'transferring', 'closed'}
+
+
+def code_location(filename, line):
+    """Code metadata only. Never serialize source text, locals, task names or repr."""
+    filename = str(filename).replace('\\', '/')
+    own = str(Path(__file__)).replace('\\', '/')
+    stdlib = str(Path(os.__file__).parent).replace('\\', '/')+'/'
+    if filename.rsplit('/',1)[0] == own.rsplit('/',1)[0] and filename.rsplit('/',1)[-1] in ('agent.py','addresses.py'):
+        name = filename.rsplit('/',1)[-1]
+    elif filename.startswith(stdlib):
+        name = 'python/'+filename[len(stdlib):]
+        if not re.fullmatch(r'python/[A-Za-z0-9_./-]{1,100}\.py', name) or '..' in name: return None
+    else: return None
+    return {'file': name, 'line': line} if type(line) is int and line > 0 else None
+
+
+def await_locations(coroutine):
+    frames = []
+    for _ in range(8):
+        frame = getattr(coroutine, 'cr_frame', None) or getattr(coroutine, 'gi_frame', None)
+        if frame is not None:
+            location = code_location(frame.f_code.co_filename, frame.f_lineno)
+            if location: frames.append(location)
+        coroutine = getattr(coroutine, 'cr_await', None) or getattr(coroutine, 'gi_yieldfrom', None)
+        if coroutine is None: break
+    return frames
+
+
+class MemoryForensics:
+    """Bounded summaries; tracing is started only by the serving process."""
+    TRACE_LIMIT = 16*1048576
+    MIN_AVAILABLE = 96*1048576
+
+    def __init__(self, *, clock=time.monotonic):
+        self.clock = clock
+        self.last_detail = self.last_heap = None
+        self.previous_rss = None
+        self.previous_sites = {}
+        self.previous_overhead = 0
+        self.restart_at = 0
+        self.trace_state = 0  # 0 unavailable, 1 tracing, 2 overhead cap, 3 low headroom
+
+    def start(self):
+        try:
+            if not tracemalloc.is_tracing(): tracemalloc.start(4)
+            self.trace_state = 1
+        except (RuntimeError, MemoryError): self.trace_state = 0
+
+    def collect(self, metrics, routes):
+        now = self.clock()
+        available = metrics.get('host_available_bytes')
+        low = type(available) is int and available < self.MIN_AVAILABLE
+        overhead = tracemalloc.get_tracemalloc_memory() if tracemalloc.is_tracing() else 0
+        if tracemalloc.is_tracing() and overhead > self.TRACE_LIMIT:
+            tracemalloc.stop()
+            self.previous_sites.clear()
+            self.trace_state = 2
+            self.restart_at = now+300
+        elif not tracemalloc.is_tracing() and self.trace_state == 2 and now >= self.restart_at and not low:
+            self.start()
+        traced, peak = tracemalloc.get_traced_memory() if tracemalloc.is_tracing() else (0, 0)
+        metrics.update(python_traced_bytes=traced, python_traced_peak_bytes=peak,
+                       python_trace_overhead_bytes=overhead, python_trace_state=self.trace_state,
+                       python_allocated_blocks=sys.getallocatedblocks(),
+                       loop_ready_handles=len(getattr(asyncio.get_running_loop(), '_ready', ())),
+                       loop_scheduled_handles=len(getattr(asyncio.get_running_loop(), '_scheduled', ())))
+        rss = metrics.get('rss_bytes')
+        growth = (type(rss) is int and self.previous_rss is not None and rss-self.previous_rss >= 16*1048576
+                  or overhead-self.previous_overhead >= 1048576)
+        if self.last_detail is not None and now-self.last_detail < (5 if growth or low else 300): return None
+        self.last_detail = now
+        self.previous_rss = rss
+        self.previous_overhead = overhead
+        detail = {'trace_state': self.trace_state, 'heap_skip_reason': 0, 'heap_sites': [],
+                  'tasks': [], 'ready_callbacks': [], 'scheduled_callbacks': [],
+                  'gc_counts': list(gc.get_count()), 'gc_collections': [s['collections'] for s in gc.get_stats()]}
+        # Never take an allocating snapshot once the host is close to OOM.
+        if low: detail['heap_skip_reason'] = 1
+        elif not tracemalloc.is_tracing(): detail['heap_skip_reason'] = 2
+        elif self.last_heap is None or now-self.last_heap >= (15 if growth else 60):
+            started = self.clock()
+            snapshot = tracemalloc.take_snapshot()
+            stats = snapshot.statistics('traceback')
+            top = heapq.nlargest(16, stats, key=lambda s:s.size)
+            sites = {}
+            for item in top:
+                frames = [loc for frame in item.traceback if (loc := code_location(frame.filename, frame.lineno))]
+                if not frames: continue
+                key = tuple((f['file'], f['line']) for f in frames)
+                previous = self.previous_sites.get(key)
+                detail['heap_sites'].append({'frames': frames[-4:], 'size_bytes': item.size, 'blocks': item.count,
+                    'previous_size_bytes': previous, 'size_delta_bytes': item.size-previous if previous is not None else None})
+                sites[key] = item.size
+            self.previous_sites = sites
+            self.last_heap = now
+            detail['heap_duration_ms'] = max(0, int((self.clock()-started)*1000))
+            del top, stats, snapshot
+        else: detail['heap_skip_reason'] = 3
+        associations = {}
+        for route in routes:
+            for slot in route.slots:
+                for task in slot.tasks or ():
+                    associations[task] = (route.diagnostic_ref, slot.reference)
+                    if len(associations) >= 4096: break
+                if len(associations) >= 4096: break
+            if len(associations) >= 4096: break
+        groups = {}
+        tasks = asyncio.all_tasks()
+        for task in itertools.islice(iter(tasks), 4096):
+            frames = await_locations(task.get_coro())
+            key = tuple((f['file'], f['line']) for f in frames)
+            # Group uncorrelated tasks; preserve a bounded sample of opaque bindings.
+            if key not in groups and len(groups) >= 64: continue
+            row = groups.setdefault(key, {'frames':frames, 'count':0, 'sessions':[]})
+            row['count'] += 1
+            if task in associations and len(row['sessions']) < 16:
+                route_ref, session_ref = associations[task]
+                ref = {'route_ref':route_ref, 'session_ref':session_ref}
+                if ref not in row['sessions']: row['sessions'].append(ref)
+        detail['tasks'] = heapq.nlargest(16, groups.values(), key=lambda row:row['count'])
+        detail['tasks_scanned'] = min(len(tasks), 4096)
+        detail['tasks_total'] = len(tasks)
+        loop = asyncio.get_running_loop()
+        for attribute, field in (('_ready', 'ready_callbacks'), ('_scheduled', 'scheduled_callbacks')):
+            counts = {}
+            handles = getattr(loop, attribute, ())
+            for handle in itertools.islice(iter(handles), 4096):
+                callback = getattr(handle, '_callback', None)
+                code = getattr(callback, '__code__', None)
+                loc = code_location(code.co_filename, code.co_firstlineno) if code is not None else None
+                key = (loc['file'], loc['line']) if loc else ('unknown', 0)
+                if key not in counts and len(counts) >= 64: continue
+                counts[key] = counts.get(key, 0)+1
+            detail[field] = [{'frames':[{'file':file, 'line':line}] if file!='unknown' else [], 'count':count}
+                             for (file,line),count in heapq.nlargest(16, counts.items(), key=lambda row:row[1])]
+            detail[field+'_scanned'] = min(len(handles),4096)
+        return detail
+
+
+def private_sessions(rows):
+    """Strict allowlist at the disk boundary; drop free text and network identities."""
+    result = []
+    for row in rows[:16]:
+        if not isinstance(row, dict): continue
+        if any(not isinstance(row.get(k), str) or not re.fullmatch(r'[0-9a-f]{32}', row[k])
+               for k in ('route_ref', 'session_ref')): continue
+        if row.get('transport') not in ('tcp', 'udp') or row.get('phase') not in SESSION_PHASES: continue
+        result.append({**{k: row[k] for k in ('route_ref', 'session_ref', 'transport', 'phase')},
+                       **{k: v for k, v in row.items() if k in SESSION_NUMBERS and type(v) is int and 0 <= v <= 2**53-1}})
+    return result
+
+
+def private_memory_detail(value):
+    """Second allowlist at the disk boundary, including all nested structures."""
+    def numbers(row, keys):
+        return {k:v for k,v in row.items() if k in keys and (v is None or type(v) is int and abs(v) <= 2**53-1)}
+    def frames(rows):
+        result = []
+        for row in rows[:8]:
+            name, line = row.get('file'), row.get('line')
+            if (isinstance(name,str) and (name in ('agent.py','addresses.py') or re.fullmatch(r'python/[A-Za-z0-9_./-]{1,100}\.py',name))
+                    and '..' not in name and type(line) is int and 0 < line < 1000000):
+                result.append({'file':name,'line':line})
+        return result
+    result = numbers(value, {'trace_state','heap_skip_reason','heap_duration_ms','tasks_scanned','tasks_total',
+                             'ready_callbacks_scanned','scheduled_callbacks_scanned'})
+    for key in ('gc_counts','gc_collections'):
+        result[key] = [v for v in value.get(key,[])[:3] if type(v) is int and 0 <= v <= 2**53-1]
+    for key in ('heap_sites','tasks','ready_callbacks','scheduled_callbacks'):
+        result[key] = []
+        for row in value.get(key,[])[:16]:
+            entry = {'frames':frames(row.get('frames',[])), **numbers(row, {'size_bytes','blocks','previous_size_bytes','size_delta_bytes','count'})}
+            if key=='tasks':
+                entry['sessions'] = [{k:ref[k] for k in ('route_ref','session_ref')}
+                    for ref in row.get('sessions',[])[:16] if all(isinstance(ref.get(k),str) and re.fullmatch(r'[0-9a-f]{32}',ref[k]) for k in ('route_ref','session_ref'))]
+            result[key].append(entry)
+    return result
+
+
 class DiagnosticLog:
-    """Private daily JSONL: two 512 KiB segments/day, at most seven UTC dates."""
-    MAX_BYTES = 512 * 1024
-    EVENTS = {'snapshot', 'memory_growth', 'memory_recovery', 'memory_pressure', 'memory_reclaimed', 'admission_rejected'}
+    """Private daily JSONL: two 4 MiB segments/day, at most seven UTC dates."""
+    MAX_BYTES = 4 * 1024 * 1024
+    PREFIX = 'relay-'
+    EVENTS = {'snapshot', 'memory_growth', 'memory_recovery', 'memory_pressure', 'memory_reclaimed', 'admission_rejected', 'memory_detail'}
     REASONS = {'route_sessions', 'shared_sessions', 'live_memory', 'memory_budget', 'udp_memory_budget', 'udp_live_memory'}
     METRICS = {'pid', 'rss_bytes', 'rss_peak_bytes', 'threads', 'fd_count', 'child_count', 'child_rss_bytes',
                'child_rss_peak_bytes', 'host_total_bytes', 'host_available_bytes', 'cgroup_current_bytes',
@@ -184,7 +387,11 @@ class DiagnosticLog:
                'session_memory_bytes', 'udp_buffer_bytes', 'udp_buffer_limit_bytes', 'headroom_bytes',
                'reclaims', 'reclaim_before_bytes', 'reclaim_after_bytes', 'reclaim_rss_before_bytes',
                'reclaim_rss_after_bytes', 'host_udp_receive_errors', 'host_udp_send_errors',
-               'host_udp_in_errors', 'log_write_failures'}
+               'host_udp_in_errors', 'log_write_failures', 'python_traced_bytes', 'python_traced_peak_bytes',
+               'python_trace_overhead_bytes', 'python_trace_state', 'python_allocated_blocks',
+               'loop_ready_handles', 'loop_scheduled_handles', 'rss_anon_bytes', 'rss_file_bytes',
+               'private_dirty_bytes', 'anonymous_bytes', 'swap_bytes', 'event_loop_lag_ms',
+               'python_version_hex', 'openssl_version_number'}
 
     def __init__(self, state_dir, *, clock=time.time, max_bytes=None):
         self.folder = Path(state_dir) / 'diagnostics'
@@ -199,7 +406,7 @@ class DiagnosticLog:
         today = datetime.fromtimestamp(self.clock(), timezone.utc).date()
         cutoff = today - timedelta(days=6)
         for path in self.folder.iterdir():
-            match = re.fullmatch(r'relay-(\d{4}-\d\d-\d\d)\.jsonl(?:\.1)?', path.name)
+            match = re.fullmatch(re.escape(self.PREFIX)+r'(\d{4}-\d\d-\d\d)\.jsonl(?:\.1)?', path.name)
             if not match: continue
             try: day = datetime.strptime(match[1], '%Y-%m-%d').date()
             except ValueError: continue
@@ -210,7 +417,7 @@ class DiagnosticLog:
             except FileNotFoundError: pass
         self.last_cleanup = self.clock()
 
-    def write(self, event, metrics, rejections=None):
+    def write(self, event, metrics, rejections=None, sessions=None, detail=None):
         if event not in self.EVENTS: return False
         now = self.clock()
         day = datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%d')
@@ -218,6 +425,10 @@ class DiagnosticLog:
         counts = {key: value for key, value in (rejections or {}).items() if key in self.REASONS and type(value) is int and value > 0}
         record = {'schema': 1, 'time': datetime.fromtimestamp(now, timezone.utc).isoformat(), 'version': VERSION, 'event': event,
                   **values, **({'rejections': counts} if counts else {})}
+        if sessions is not None:
+            record.update(sessions=private_sessions(sessions), session_sample_limit=16)
+        if detail is not None:
+            record['detail'] = private_memory_detail(detail)
         data = (json.dumps(record, separators=(',', ':'), allow_nan=False) + '\n').encode()
         if len(data) > self.max_bytes: return False
         try:
@@ -225,7 +436,7 @@ class DiagnosticLog:
             self.folder.mkdir(parents=True, mode=0o700, exist_ok=True)
             if self.last_cleanup is None or now-self.last_cleanup >= 60 or datetime.fromtimestamp(self.last_cleanup, timezone.utc).strftime('%Y-%m-%d') != day:
                 self.prune()
-            path = self.folder / ('relay-' + day + '.jsonl')
+            path = self.folder / (self.PREFIX + day + '.jsonl')
             if path.is_symlink(): raise OSError('Unsafe diagnostics file')
             if path.exists() and path.stat().st_size + len(data) > self.max_bytes:
                 path.replace(path.with_name(path.name + '.1'))
@@ -244,6 +455,11 @@ class DiagnosticLog:
             return False
 
 
+class ForensicLog(DiagnosticLog):
+    """Independent rotation prevents detailed records from evicting resource history."""
+    PREFIX = 'memory-'
+
+
 def diagnostic_memory(child_pids=(), proc=Path('/proc'), cgroups=Path('/sys/fs/cgroup')):
     """Numeric process/cgroup metrics only; no argv, environment or traffic."""
     def status(path):
@@ -251,12 +467,20 @@ def diagnostic_memory(child_pids=(), proc=Path('/proc'), cgroups=Path('/sys/fs/c
         try:
             for line in path.read_text().splitlines():
                 key, _, value = line.partition(':')
-                if key in ('VmRSS', 'VmHWM', 'Threads'):
+                if key in ('VmRSS', 'VmHWM', 'Threads', 'RssAnon', 'RssFile'):
                     result[key] = int(value.split()[0]) * (1 if key == 'Threads' else 1024)
         except (OSError, ValueError): pass
         return result
     own = status(proc/'self/status')
-    result = {'pid': os.getpid(), 'rss_bytes': own.get('VmRSS'), 'rss_peak_bytes': own.get('VmHWM'), 'threads': own.get('Threads')}
+    result = {'pid': os.getpid(), 'rss_bytes': own.get('VmRSS'), 'rss_peak_bytes': own.get('VmHWM'), 'threads': own.get('Threads'),
+              'python_version_hex': sys.hexversion, 'openssl_version_number':ssl.OPENSSL_VERSION_NUMBER}
+    result.update(rss_anon_bytes=own.get('RssAnon'), rss_file_bytes=own.get('RssFile'))
+    try:
+        for line in (proc/'self/smaps_rollup').read_text().splitlines():
+            key, _, value = line.partition(':')
+            target = {'Private_Dirty':'private_dirty_bytes','Anonymous':'anonymous_bytes','Swap':'swap_bytes'}.get(key)
+            if target: result[target] = int(value.split()[0])*1024
+    except (OSError, ValueError): pass
     try: result['fd_count'] = sum(1 for _ in (proc/'self/fd').iterdir())
     except OSError: pass
     children = [status(proc/str(pid)/'status') for pid in child_pids if type(pid) is int and pid > 0]
@@ -296,15 +520,24 @@ class RelayDiagnostics:
     def __init__(self, state_dir, *, clock=time.monotonic, sample=diagnostic_memory, log=None):
         self.clock, self.sample = clock, sample
         self.log = log if log is not None else DiagnosticLog(state_dir)
+        self.forensic_log = ForensicLog(state_dir)
         self.sampled_at = self.snapshot_at = None
         self.last_events, self.rejections = {}, {}
         self.previous_memory = {}
         self.previous_reclaims = 0
         self.metrics = {}
         self.pressured = False
+        self.closed_sessions = deque(maxlen=16)
+        self.forensics = MemoryForensics(clock=clock)
+        self.expected_tick = None
+
+    def closed(self, row):
+        self.closed_sessions.append(row)
 
     def tick(self, agent):
         now = self.clock()
+        lag = max(0, int((now-self.expected_tick)*1000)) if self.expected_tick is not None else 0
+        self.expected_tick = now+1
         if self.sampled_at is not None and now-self.sampled_at < 5: return
         self.sampled_at = now
         budget = agent.session_budget
@@ -325,7 +558,12 @@ class RelayDiagnostics:
                             reclaims=budget.pressure.reclaims, reclaim_before_bytes=budget.pressure.reclaim_before,
                             reclaim_after_bytes=budget.pressure.reclaim_after,
                             reclaim_rss_before_bytes=budget.pressure.reclaim_rss_before,
-                            reclaim_rss_after_bytes=budget.pressure.reclaim_rss_after, log_write_failures=self.log.failures)
+                            reclaim_rss_after_bytes=budget.pressure.reclaim_rss_after, log_write_failures=self.log.failures+self.forensic_log.failures,
+                            event_loop_lag_ms=lag)
+        # Keep the existing resource log alive even if heap inspection fails.
+        detail = None
+        try: detail = self.forensics.collect(self.metrics, routes)
+        except Exception: self.log.failures += 1
         events = []
         if self.snapshot_at is None or now-self.snapshot_at >= 60:
             events.append('snapshot'); self.snapshot_at = now
@@ -341,11 +579,26 @@ class RelayDiagnostics:
         if budget.pressure.reclaims != self.previous_reclaims:
             events.append('memory_reclaimed'); self.previous_reclaims = budget.pressure.reclaims
         if self.rejections: events.append('admission_rejected')
+        if not events and detail is None: return
+        # Keep the largest observed buffers, bounded independently of connection count.
+        import heapq
+        active = heapq.nlargest(16, (slot.diagnostic() for route in routes for slot in route.slots),
+                               key=lambda row: sum(row.get(k, 0) for k in SESSION_NUMBERS if 'buffer' in k))
+        closed = list(self.closed_sessions)
+        sampled = (active + closed)[:16] if len(active) < 16 else active
+        wrote = False
+        if detail is not None:
+            self.forensic_log.write('memory_detail', self.metrics, sessions=sampled, detail=detail)
+            self.metrics['log_write_failures'] = self.log.failures+self.forensic_log.failures
         for event in events:
             if now-self.last_events.get(event, -float('inf')) < (60 if event=='memory_reclaimed' else 15): continue
-            if self.log.write(event, self.metrics, self.rejections if event=='admission_rejected' else None):
+            if self.log.write(event, self.metrics, self.rejections if event=='admission_rejected' else None, sessions=sampled):
+                wrote = True
                 self.last_events[event] = now
                 if event=='admission_rejected': self.rejections.clear()
+        if wrote:
+            logged_closed = {r['session_ref'] for r in sampled if r['phase'] == 'closed'}
+            self.closed_sessions = deque((r for r in self.closed_sessions if r['session_ref'] not in logged_closed), maxlen=16)
 
 
 def available_memory(proc=Path('/proc'), cgroups=Path('/sys/fs/cgroup')):
@@ -562,6 +815,12 @@ class SessionBudget:
 class SessionSlot:
     def __init__(self, route):
         self.route = route
+        self.reference = secrets.token_hex(16)
+        self.started = time.monotonic()
+        self.phase = 'admitted'
+        self.sent = self.received = 0
+        self.streams = None
+        self.tasks = None
         # Kernel UDP receives are accounted separately, by their actual size.
         # TCP must leave room for both directions' readers, pumps and writers.
         self.cost = route.session_cost()
@@ -570,8 +829,58 @@ class SessionSlot:
         route.session_budget.memory_used += self.cost
         route.slots.add(self)
 
+    def diagnostic(self):
+        result = {'route_ref': self.route.diagnostic_ref, 'session_ref': self.reference,
+                  'transport': self.route.config['transport'], 'phase': self.phase,
+                  'age_seconds': max(0, int(time.monotonic()-self.started)),
+                  'sent_bytes': self.sent, 'received_bytes': self.received, 'reserved_bytes': self.cost}
+        if self.streams:
+            reader, writer, incoming, upstream = self.streams
+            for name, stream in (('client', reader), ('upstream', incoming)):
+                if stream is not None:
+                    result[name+'_read_buffer_bytes'] = len(getattr(stream, '_buffer', b''))
+                    error_method = getattr(stream, 'exception', None)
+                    if callable(error_method):
+                        error = error_method()
+                        result[name+'_read_error_code'] = (0 if error is None else 1 if isinstance(error,TimeoutError)
+                            else 2 if isinstance(error,ConnectionError) else 3 if isinstance(error,OSError) else 4)
+                        trace = error.__traceback__ if error is not None else None
+                        depth = 0
+                        while trace is not None and depth < 64:
+                            depth += 1; trace = trace.tb_next
+                        result[name+'_read_error_traceback_frames'] = depth
+            for name, stream in (('client', writer), ('upstream', upstream)):
+                if stream is not None:
+                    transport = getattr(stream, 'transport', None)
+                    if transport is not None:
+                        try: result[name+'_write_buffer_bytes'] = max(0, transport.get_write_buffer_size())
+                        except (AttributeError, OSError, RuntimeError): pass
+                        result[name+'_transport_closing'] = int(transport.is_closing()) if hasattr(transport,'is_closing') else 0
+                        result[name+'_transport_read_paused'] = int(getattr(transport,'_paused',False))
+                        protocol = getattr(transport, '_ssl_protocol', None)
+                        if protocol is not None:
+                            for field in ('incoming','outgoing'):
+                                bio = getattr(protocol,'_'+field,None)
+                                if bio is not None: result[name+'_tls_'+field+'_bytes'] = bio.pending
+                            result[name+'_tls_backlog_bytes'] = max(0,getattr(protocol,'_write_buffer_size',0))
+                            result[name+'_tls_backlog_items'] = len(getattr(protocol,'_write_backlog',()))
+                            result[name+'_tls_read_buffer_bytes'] = len(getattr(protocol,'_ssl_buffer',b''))
+                            for source, field in (('_state','tls_state'),('_app_state','tls_app_state')):
+                                value = getattr(getattr(protocol,source,None),'value',None)
+                                if type(value) is int: result[name+'_'+field] = max(0,value)
+                            for source, field in (('_ssl_reading_paused','tls_reading_paused'),('_ssl_writing_paused','tls_writing_paused')):
+                                value = getattr(protocol,source,None)
+                                if type(value) is bool: result[name+'_'+field] = int(value)
+        return result
+
     def release(self):
         if self in self.route.slots:
+            self.phase = 'closed'
+            if self.route.diagnostic_closed is not None:
+                try: self.route.diagnostic_closed(self.diagnostic())
+                except Exception: pass  # Telemetry cannot interfere with releasing a slot.
+            self.streams = None
+            self.tasks = None
             self.route.slots.remove(self)
             self.route.session_budget.used -= 1
             self.route.session_budget.memory_used -= self.cost
@@ -744,6 +1053,7 @@ class UpstreamUDP(asyncio.DatagramProtocol):
         if not self.route.closed and self.route.transport.get_write_buffer_size() < 262144:
             self.route.transport.sendto(data, self.client)
             self.route.received += len(data)
+            if self.slot: self.slot.received += len(data)
             self.route.packet_received()
         elif not self.route.closed:
             self.route.failure('udp_buffer_full', dropped=True)
@@ -755,6 +1065,8 @@ class UpstreamUDP(asyncio.DatagramProtocol):
 class RelayRoute(asyncio.DatagramProtocol):
     def __init__(self, config, listen_host='0.0.0.0', limits=None, session_budget=None, buffer_budget=None):
         self.config, self.listen_host = config, listen_host
+        self.diagnostic_ref = secrets.token_hex(16)
+        self.diagnostic_closed = None
         self.limits = limits or {}
         self.session_budget = session_budget or SessionBudget(65536)
         self.slots = set()
@@ -880,12 +1192,16 @@ class RelayRoute(asyncio.DatagramProtocol):
         upstream = None
         pumps = []
         phase = 'tcp_connect'
+        slot.phase = 'connecting'
+        slot.streams = (reader, writer, None, None)
         try:
             if self.config.get('auth'):
+                slot.phase = 'authenticating'
                 try:
                     await writer.start_tls(self.tls_context, ssl_handshake_timeout=5)
                     await connect_request(reader, writer, self.config)
                     slot.authenticated()
+                    slot.phase = 'connecting'
                 except (SecurityError, OSError, asyncio.TimeoutError, ConnectionError):
                     self.authentication_rejections += 1
                     return
@@ -893,6 +1209,8 @@ class RelayRoute(asyncio.DatagramProtocol):
                 self.backoff_rejections += 1
                 return
             incoming, upstream = await self.connect_upstream()
+            slot.streams = (reader, writer, incoming, upstream)
+            slot.phase = 'transferring'
             self.writers.add(upstream)
             phase = 'tcp_transfer'
             if self.config.get('auth'):
@@ -908,6 +1226,12 @@ class RelayRoute(asyncio.DatagramProtocol):
                     try:
                         data = await asyncio.wait_for(source.read(65536), remaining)
                     except asyncio.TimeoutError:
+                        # A transport may cache TimeoutError (e.g. TLS shutdown).
+                        # It is terminal, unlike our wait_for inactivity deadline.
+                        # Retrying would re-raise the same exception and retain an
+                        # ever-growing traceback/Task chain until the idle limit.
+                        if source.exception() is not None:
+                            raise
                         if time.monotonic() - last_activity >= self.limits.get('tcp_idle_seconds', TCP_IDLE_TIMEOUT):
                             raise IdleClose() from None
                         continue  # The opposite direction is still transferring.
@@ -924,15 +1248,18 @@ class RelayRoute(asyncio.DatagramProtocol):
                     except asyncio.TimeoutError:
                         raise WriteTimeout() from None
                     if direction == 'sent':
+                        slot.sent += len(data)
                         self.sent += len(data)
                         self.last_sent_at = int(time.time())
                         self.tcp_waiting.setdefault(task, time.monotonic())
                     else:
+                        slot.received += len(data)
                         self.received += len(data)
                         self.last_received_at = int(time.time())
                         self.tcp_waiting.pop(task, None)
 
             pumps = [asyncio.create_task(pump(reader, upstream, 'sent')), asyncio.create_task(pump(incoming, writer, 'received'))]
+            slot.tasks = (task, *pumps)
             # Preserve half-close: a client can finish its request before the response.
             await asyncio.gather(*pumps)
         except IdleClose:
@@ -987,6 +1314,7 @@ class RelayRoute(asyncio.DatagramProtocol):
             if session.transport.get_write_buffer_size() < 262144:
                 session.transport.sendto(data)
                 self.sent += len(data)
+                if session.slot: session.slot.sent += len(data)
                 self.sent_packets += 1
                 self.last_sent_at = int(time.time())
                 if session.awaiting_since is None: session.awaiting_since = time.monotonic()
@@ -1021,10 +1349,12 @@ class RelayRoute(asyncio.DatagramProtocol):
                 session.transport.close()
                 return
             self.sessions[client] = session
+            slot.phase = 'transferring'
             retained = True
             for data in self.pending[client]:
                 session.transport.sendto(data)
                 self.sent += len(data)
+                slot.sent += len(data)
                 self.sent_packets += 1
                 self.last_sent_at = int(time.time())
                 if session.awaiting_since is None: session.awaiting_since = time.monotonic()
@@ -1052,14 +1382,17 @@ class RelayRoute(asyncio.DatagramProtocol):
         self.closed = True
         if self.server:
             self.server.close()
-            await self.server.wait_closed()
         if self.transport: self.transport.abort()
         sessions = list(self.sessions.values())
         for session in sessions: session.transport.abort()
-        for writer in self.writers: writer.close()
+        # Explicit route retirement already cancels its streams. Abort transports
+        # before waiting: newer asyncio servers also wait for accepted clients,
+        # and a silent TLS peer must not hold retirement for close_notify.
+        for writer in list(self.writers): writer.transport.abort()
         tasks = list(self.tasks)
         for task in tasks: task.cancel()
         if tasks: await asyncio.gather(*tasks, return_exceptions=True)
+        if self.server: await self.server.wait_closed()
         closed = [getattr(item, 'closed_future', None) for item in (self, *sessions)]
         if any(closed): await asyncio.gather(*(future for future in closed if future is not None))
         self.sessions.clear()
@@ -1076,6 +1409,8 @@ class RelayRoute(asyncio.DatagramProtocol):
                 'sessions': len(self.slots), 'errors': self.errors,
                 'target_verified': False,
                 'diagnostics': {'sent_packets': self.sent_packets, 'received_packets': self.received_packets,
+                    'route_ref': self.diagnostic_ref,
+                    'session_refs': sorted(slot.reference for slot in self.slots)[:16],
                     'interval': self.recent.snapshot(), 'statistics_since': self.statistics_since,
                     'tcp_idle_closes': self.idle_closes, 'authentication_rejections': self.authentication_rejections,
                     'upstream_backoff_seconds': max(0, int(self.connect_retry_at-time.monotonic()+.999)),
@@ -1441,6 +1776,10 @@ class Agent:
 
     def make_route(self, config):
         route = RelayRoute(config, self.listen_host, self.limits, self.session_budget, self.buffer_budget)
+        # Reuse existing high-entropy controller authentication material, domain-separated.
+        # Only an opaque reference is written to diagnostics; the key never is.
+        route.diagnostic_ref = route_reference(bytes.fromhex(self.settings()['token_sha256']), config)
+        route.diagnostic_closed = self.diagnostics.closed
         if config.get('auth'):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -1708,6 +2047,7 @@ class Agent:
             await asyncio.sleep(1)
 
     async def serve(self):
+        self.diagnostics.forensics.start()
         await self.restore()
         await self.private_transport.restore()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -1743,5 +2083,7 @@ class Agent:
 if __name__ == '__main__':
     import sys
     if '--version' in sys.argv: print(VERSION)
-    elif '--prune-diagnostics' in sys.argv: DiagnosticLog(STATE_DIR).prune()
+    elif '--prune-diagnostics' in sys.argv:
+        DiagnosticLog(STATE_DIR).prune()
+        ForensicLog(STATE_DIR).prune()
     else: asyncio.run(Agent().serve())
