@@ -42,12 +42,24 @@ if [[ -n "${API_PORT}" ]] && { [[ ! "${API_PORT}" =~ ^[0-9]{1,5}$ ]] || (( 10#${
 fi
 [[ ${EUID} -eq 0 ]] || { printf 'Установщик необходимо запустить от root.\n' >&2; exit 1; }
 command -v apt-get >/dev/null || { printf 'Требуется ОС с apt-get (Debian/Ubuntu).\n' >&2; exit 1; }
+if command -v python3 >/dev/null; then
+python3 - <<'PY_RUNTIME'
+import sys
+if sys.version_info < (3, 11):
+    raise SystemExit('Relay Agent requires Python 3.11+ for protected TCP; install a supported Python before continuing.')
+PY_RUNTIME
+fi
 export DEBIAN_FRONTEND=noninteractive
 umask 077
 if ! command -v python3 >/dev/null || ! command -v openssl >/dev/null || ! command -v curl >/dev/null || ! command -v tar >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
   apt-get -o DPkg::Lock::Timeout=300 update
   apt-get -o DPkg::Lock::Timeout=300 install -y ca-certificates curl tar python3 openssl
 fi
+python3 - <<'PY_RUNTIME'
+import sys
+if sys.version_info < (3, 11):
+    raise SystemExit('Relay Agent requires Python 3.11+ for protected TCP; install a supported Python before continuing.')
+PY_RUNTIME
 if [[ -z "${PUBLIC_IP}" && -f /etc/vps-control-relay-agent/config.json ]]; then
   PUBLIC_IP="$(python3 -c 'import json; print(json.load(open("/etc/vps-control-relay-agent/config.json"))["public_ip"])')"
 fi

@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.10', '3.11', '3.12']
+        python: ['3.11', '3.12']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
@@ -26,6 +26,15 @@ jobs:
           python tests/relay_security_test.py
           python tests/relay_diagnostics_test.py
           python tests/relay_activation_test.py
+  unsupported-python:
+    name: Reject unsupported Python before installation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+      - run: python tests/private_repository_test.py PrivateRepositoryTests.test_installer_checks_python_before_mutation
   verify:
     runs-on: ubuntu-24.04
     steps:
@@ -55,7 +64,7 @@ jobs:
         run: sudo python3 tests/relay_systemd_smoke.py
   release:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/pro' || github.ref == 'refs/heads/test-pro')
-    needs: [verify, stream-regressions]
+    needs: [verify, stream-regressions, unsupported-python]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

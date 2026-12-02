@@ -6,6 +6,11 @@ LIB=/usr/local/lib/vps-control-relay-agent
 SOURCE="$(cd -- "$(dirname -- "$0")" && pwd)"
 export DEBIAN_FRONTEND=noninteractive
 [[ ${EUID} -eq 0 ]] || { echo 'Relay Agent необходимо устанавливать от root.' >&2; exit 1; }
+python3 - <<'PY_RUNTIME'
+import sys
+if sys.version_info < (3, 11):
+    raise SystemExit('Relay Agent requires Python 3.11+ for protected TCP; install a supported Python before continuing.')
+PY_RUNTIME
 if [[ "${RELAY_UPDATE_LOCKED:-0}" != 1 ]]; then
   mkdir -p /run/lock
   exec 9>/run/lock/vps-control-relay-update.lock
