@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -18,6 +19,18 @@ spec.loader.exec_module(update)
 
 
 class PrivateRepositoryTests(unittest.TestCase):
+    def test_installer_checks_python_before_mutation(self):
+        for name, first_mutation in [('protocol-images/relay-agent/install.sh', 'mkdir -p /run/lock'), ('install.sh', 'apt-get -o'), ('scripts/install-agent.sh', 'apt-get -o')]:
+            source = (ROOT/name).read_text()
+            guard = source.split("<<'PY_RUNTIME'\n", 1)[1].split('\nPY_RUNTIME', 1)[0]
+            self.assertLess(source.index("<<'PY_RUNTIME'"), source.index(first_mutation))
+            for version in [(3, 10), (3, 11), (3, 12)]:
+                with patch.object(sys, 'version_info', version):
+                    if version < (3, 11):
+                        with self.assertRaisesRegex(SystemExit, 'Python 3.11'): exec(guard, {})
+                    else:
+                        exec(guard, {})
+
     def test_api_download_uses_scoped_authorization_and_binary_accept(self):
         response = io.BytesIO(b'archive')
         opener = SimpleNamespace(open=lambda request, timeout: response)
