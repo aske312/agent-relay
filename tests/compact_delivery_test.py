@@ -1,0 +1,108 @@
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from contextlib import ExitStack
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'scripts'))
+import delivery_delta as delta
+spec=importlib.util.spec_from_file_location('compact_builder',ROOT/'scripts/build-release.py')
+builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
+
+
+class CompactDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.folder=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo=self.folder/'repo';source=self.repo/'protocol-images/relay-agent';source.mkdir(parents=True)
+        for name in delta.FILES:shutil.copyfile(ROOT/'protocol-images/relay-agent'/name,source/name)
+        def git(*args):return subprocess.check_output(['git',*args],cwd=self.repo,text=True).strip()
+        git('init','--quiet');git('add','.')
+        git('-c','user.name=Compact test','-c','user.email=test@example.invalid','commit','--quiet','-m','fixture')
+        version=json.loads((source/'manifest.json').read_text(encoding='utf-8'))['version']
+        self.plan={'version':'v'+version,'release_version':'v'+version,'channel':'production','commit':git('rev-parse','HEAD'),
+                   'tree':git('rev-parse','HEAD^{tree}'),'tag':'agent-v'+version,'candidate_tag':''}
+        self.full,self.compact=self.folder/'full',self.folder/'compact'
+        builder.build_release(self.repo,self.full,self.plan)
+        self.bases=delta.load_bases(ROOT)
+        self.original,self.containers=delta.build(self.full,self.compact,self.plan,self.bases)
+
+    def stage(self, base, index):
+        source,library=self.folder/('stage'+str(index)),self.folder/('lib'+str(index))
+        source.mkdir();library.mkdir()
+        for name,body in self.containers.items():(source/name).write_bytes(body)
+        for name,body in base.items():(library/name).write_bytes(body)
+        return source,library
+
+    def test_all_supported_bases_reconstruct_the_exact_full_runtime_below_network_budget(self):
+        self.assertLessEqual((self.compact/delta.NAMES[0]).stat().st_size,16*1024)
+        for index,base in enumerate(self.bases+[{name:self.original[name] for name in delta.PYTHON_FILES}]):
+            source,library=self.stage(base,index)
+            # Execute exactly the signed installer preflight, without installing services.
+            code=self.containers['install.sh'].decode().split("<<'PY_COMPACT'\n",1)[1].split('\nPY_COMPACT',1)[0]
+            subprocess.run([sys.executable,'-c',code,str(source),str(library)],check=True,capture_output=True)
+            for name in delta.PYTHON_FILES:self.assertEqual((source/name).read_bytes(),self.original[name])
+            for name,body in base.items():self.assertEqual((library/name).read_bytes(),body)
+        metadata=json.loads((self.compact/delta.NAMES[1]).read_text())
+        self.assertEqual(metadata['canonical_digest'],delta.sha256(self.full/delta.NAMES[0]))
+        self.assertEqual(metadata['digest'],delta.sha256(self.compact/delta.NAMES[0]))
+
+    def test_unknown_or_modified_base_is_rejected_before_staged_or_installed_files_change(self):
+        base=dict(self.bases[0]);base['update.py']+=b'\n# unexpected local change\n'
+        source,library=self.stage(base,100)
+        code=self.containers['install.sh'].decode().split("<<'PY_COMPACT'\n",1)[1].split('\nPY_COMPACT',1)[0]
+        result=subprocess.run([sys.executable,'-c',code,str(source),str(library)],capture_output=True)
+        self.assertNotEqual(result.returncode,0)
+        for name in delta.PYTHON_FILES:self.assertEqual((source/name).read_bytes(),self.containers[name])
+        for name,body in base.items():self.assertEqual((library/name).read_bytes(),body)
+
+    @unittest.skipUnless(shutil.which('openssl') and shutil.which('bash'),'OpenSSL and bash required')
+    def test_existing_bridge_worker_accepts_compact_package_and_reconstructs_full_verified_code(self):
+        import base64,gzip
+        base=json.loads(gzip.decompress((ROOT/'tests/fixtures/update-bases/bridge-1.6.9.json.gz').read_bytes()))
+        base={key:base64.b64decode(value) for key,value in base.items()}
+        library=self.folder/'old-worker';library.mkdir()
+        for key,body in base.items():(library/key).write_bytes(body)
+        (library/'manifest.json').write_text('{"version":"1.6.9"}')
+        spec=importlib.util.spec_from_file_location('legacy_compact_worker',library/'update.py')
+        worker=importlib.util.module_from_spec(spec);spec.loader.exec_module(worker)
+        key=self.folder/'signing.pem'
+        subprocess.run(['openssl','genpkey','-algorithm','ED25519','-out',str(key)],check=True,capture_output=True)
+        public=subprocess.check_output(['openssl','pkey','-in',str(key),'-pubout'])
+        raw=(self.compact/delta.NAMES[1]).read_bytes()
+        signature=subprocess.check_output(['openssl','pkeyutl','-sign','-rawin','-inkey',str(key),'-in',str(self.compact/delta.NAMES[1])])
+        envelope=json.dumps({'metadata':base64.b64encode(raw).decode(),'signature':base64.b64encode(signature).decode()}).encode()
+        config=self.folder/'old-config';state=self.folder/'old-state';config.mkdir();state.mkdir()
+        (config/'config.json').write_text('{}');(config/'updates.json').write_text('{"enabled":true}')
+        original_run=subprocess.run;installs=[]
+        def run(command,**kwargs):
+            if command[0]=='bash' and Path(command[1]).name=='install.sh':
+                source=Path(command[1]).parent
+                code=(source/'install.sh').read_text(encoding='utf-8').split("<<'PY_COMPACT'\n",1)[1].split('\nPY_COMPACT',1)[0]
+                original_run([sys.executable,'-c',code,str(source),str(library)],check=True,capture_output=True)
+                for name in delta.PYTHON_FILES:self.assertEqual((source/name).read_bytes(),self.original[name])
+                installs.append(command);return SimpleNamespace(returncode=0)
+            return original_run(command,**kwargs)
+        with ExitStack() as stack:
+            for name,value in [('ROOT',config),('STATE',state),('PUBLIC_KEY',public)]:stack.enter_context(patch.object(worker,name,value))
+            stack.enter_context(patch.object(worker.os,'geteuid',return_value=0,create=True))
+            stack.enter_context(patch.object(worker.os,'chown',create=True))
+            stack.enter_context(patch.object(worker,'open',side_effect=lambda path,*args,**kw:open(self.folder/'lock' if str(path).startswith('/run/lock/') else path,*args,**kw),create=True))
+            stack.enter_context(patch.dict(sys.modules,{'fcntl':SimpleNamespace(flock=lambda *_:None,LOCK_EX=2,LOCK_NB=4)}))
+            stack.enter_context(patch.object(worker,'panel_source',return_value={'url':'https://controller.example/relay-agent/releases'}))
+            stack.enter_context(patch.object(worker,'panel_fetch',side_effect=[envelope,(self.compact/delta.NAMES[0]).read_bytes()]))
+            stack.enter_context(patch.object(worker.subprocess,'run',side_effect=run))
+            worker.main()
+        self.assertEqual(len(installs),1)
+        self.assertEqual(json.loads((config/'installed-release.json').read_text())['version'],self.plan['version'].removeprefix('v'))
+
+
+if __name__=='__main__':unittest.main()
