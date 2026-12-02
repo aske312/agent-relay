@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 from release_metadata import verify_artifacts
+import delivery_delta
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('delivery_updater', ROOT/'protocol-images/relay-agent/update.py')
@@ -61,5 +62,8 @@ def publish(folder, plan, key):
 if __name__ == '__main__':
     plan = {key: os.environ['PLAN_'+key.upper()] for key in
             ('version', 'release_version', 'channel', 'commit', 'tree', 'candidate_tag', 'tag')}
-    publish(ROOT/'outputs', plan, os.environ['AGENT_RELEASE_SIGNING_KEY'])
+    with tempfile.TemporaryDirectory(prefix='compact-delivery-') as name:
+        folder = Path(name)
+        delivery_delta.build(ROOT/'outputs', folder, plan, delivery_delta.load_bases(ROOT))
+        publish(folder, plan, os.environ['AGENT_RELEASE_SIGNING_KEY'])
     print('Private delivery package published')

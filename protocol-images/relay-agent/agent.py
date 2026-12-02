@@ -180,7 +180,7 @@ async def connect_request(reader, writer, config):
         raise SecurityError('TCP ingress authentication or destination rejected') from None
 
 
-VERSION = '1.7.0'
+VERSION = '1.7.1'
 
 
 def display_version():

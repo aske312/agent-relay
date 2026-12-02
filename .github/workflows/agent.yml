@@ -56,6 +56,7 @@ jobs:
           python3 tests/relay_activation_test.py
           python3 tests/relay_update_test.py
           python3 tests/panel_delivery_test.py
+          python3 tests/compact_delivery_test.py
           python3 tests/delivery_publication_test.py
           python3 tests/private_repository_test.py
           python3 scripts/audit-migration.py --check
@@ -113,6 +114,8 @@ jobs:
           PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
           PLAN_TAG: ${{ needs.plan.outputs.tag }}
         run: python3 scripts/build-release.py
+      - name: Verify compact compatibility delivery against canonical runtime
+        run: python3 scripts/delivery_delta.py
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.artifact.outputs.name }}

@@ -1,0 +1,134 @@
+"""Small signed delivery packages that reconstruct the exact canonical runtime."""
+import ast
+import base64
+import difflib
+import gzip
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+from release_metadata import FILES, NAMES, sha256, verify_artifacts
+
+PYTHON_FILES = ('agent.py', 'addresses.py', 'credentials.py', 'update.py')
+MAX_DELIVERY = 16*1024
+
+# Embedded in the signed installer. It reads installed base files, never executes
+# patch containers, and validates every result before replacing staged sources.
+RESTORE = '''import ast,hashlib,pathlib,sys
+source,library=map(pathlib.Path,sys.argv[1:3])
+rebuilt={}
+for name in ('agent.py','addresses.py','credentials.py','update.py'):
+ tree=ast.parse((source/name).read_text(encoding='utf-8'))
+ fields={}
+ for node in tree.body:
+  if not isinstance(node,ast.Assign) or len(node.targets)!=1 or not isinstance(node.targets[0],ast.Name):raise ValueError('Invalid compact runtime')
+  fields[node.targets[0].id]=ast.literal_eval(node.value)
+ target=fields['DELTA_TARGET_SHA256']
+ original=(library/name).read_bytes()
+ digest=hashlib.sha256(original).hexdigest()
+ if digest==target:result=original
+ else:
+  operations=fields['DELTA_BASES'].get(digest)
+  if operations is None:raise ValueError('Installed runtime is not a verified update base')
+  lines=original.splitlines(keepends=True);cursor=0;parts=[]
+  for start,end,encoded in operations:
+   if type(start)is not int or type(end)is not int or not cursor<=start<=end<=len(lines):raise ValueError('Invalid compact range')
+   if not isinstance(encoded,bytes):raise ValueError('Invalid compact replacement')
+   parts.extend(lines[cursor:start]);parts.append(encoded);cursor=end
+  parts.extend(lines[cursor:]);result=b''.join(parts)
+ if len(result)>1024*1024 or hashlib.sha256(result).hexdigest()!=target:raise ValueError('Reconstructed runtime checksum mismatch')
+ compile(result,name,'exec');rebuilt[name]=result
+for name,result in rebuilt.items():
+ (source/name).write_bytes(result)
+ for cached in (source/'__pycache__').glob(pathlib.Path(name).stem+'.*.pyc'):cached.unlink()
+'''
+
+
+def load_bases(root):
+    bases = []
+    for path in sorted((root/'tests/fixtures/update-bases').glob('*.json.gz')):
+        value = json.loads(gzip.decompress(path.read_bytes()))
+        bases.append({name:base64.b64decode(value[name], validate=True) for name in PYTHON_FILES})
+    tags = subprocess.check_output(['git', 'tag', '--list', 'agent-v*'], cwd=root, text=True).splitlines()
+    for tag in tags:
+        if not re.fullmatch(r'agent-v\d+\.\d+\.\d+', tag): continue
+        # Controller delivery was introduced in 1.7; earlier standalone clients
+        # continue to consume canonical full archives through the repository API.
+        if tuple(map(int,tag.removeprefix('agent-v').split('.'))) < (1,7,0): continue
+        bases.append({name:subprocess.check_output(['git','show',tag+':protocol-images/relay-agent/'+name],cwd=root)
+                      for name in PYTHON_FILES})
+    if not bases: raise ValueError('No verified delivery bases')
+    return bases
+
+
+def carrier(name, target, bases, version):
+    changes = {}
+    wanted = target.splitlines(keepends=True)
+    for base in bases:
+        before = base[name]
+        digest = hashlib.sha256(before).hexdigest()
+        if digest in changes or before == target: continue
+        lines = before.splitlines(keepends=True)
+        changes[digest] = [(first,last,b''.join(wanted[start:end]))
+            for operation,first,last,start,end in difflib.SequenceMatcher(a=lines,b=wanted,autojunk=False).get_opcodes()
+            if operation != 'equal']
+    return ("VERSION = "+repr(version)+"\nDELTA_TARGET_SHA256 = "+repr(hashlib.sha256(target).hexdigest())+
+            '\nDELTA_BASES = '+repr(changes)+'\n').encode()
+
+
+def reconstruct(source, library):
+    # Test the identical program embedded in the installation package.
+    subprocess.run([sys.executable,'-c',RESTORE,str(source),str(library)],check=True,capture_output=True)
+
+
+def build(folder, output, plan, bases):
+    verify_artifacts(folder, plan)
+    with tarfile.open(folder/NAMES[0], 'r:gz') as archive:
+        original = {name:archive.extractfile(name).read() for name in FILES}
+    compact = dict(original)
+    version = plan['version'].removeprefix('v')
+    for name in PYTHON_FILES: compact[name] = carrier(name, original[name], bases, version)
+    marker = b"\npython3 - <<'PY_RUNTIME'\n"
+    if original['install.sh'].count(marker) != 1: raise ValueError('Installer preflight boundary changed')
+    shim = b"\npython3 - \"${SOURCE}\" \"${LIB}\" <<'PY_COMPACT'\n"+RESTORE.encode()+b'\nPY_COMPACT\n'
+    compact['install.sh'] = original['install.sh'].replace(marker, shim+marker, 1)
+    output.mkdir(parents=True, exist_ok=True)
+    with (output/NAMES[0]).open('wb') as file, gzip.GzipFile(fileobj=file,mode='wb',filename='',mtime=0,compresslevel=9) as zipped, tarfile.open(fileobj=zipped,mode='w') as archive:
+        for name in sorted(FILES):
+            entry=tarfile.TarInfo(name);entry.size=len(compact[name]);entry.mode=0o755 if name.endswith('.sh') else 0o644
+            archive.addfile(entry,io.BytesIO(compact[name]))
+    if (output/NAMES[0]).stat().st_size > MAX_DELIVERY:
+        raise ValueError('Compatibility delivery exceeds the verified 16 KiB network budget: '+str((output/NAMES[0]).stat().st_size))
+    metadata=json.loads((folder/NAMES[1]).read_text(encoding='utf-8'))
+    metadata.update(canonical_digest=metadata['digest'], digest=sha256(output/NAMES[0]),delivery_format='delta-v1')
+    (output/NAMES[1]).write_text(json.dumps(metadata,indent=2)+'\n',encoding='utf-8')
+    verify_artifacts(output,plan)
+    return original, compact
+
+
+def verify_delivery(folder, root):
+    plan=json.loads((folder/NAMES[1]).read_text(encoding='utf-8'))
+    bases=load_bases(root)
+    with tempfile.TemporaryDirectory(prefix='verify-compact-') as name:
+        directory=Path(name)
+        original,compact=build(folder,directory/'delivery',plan,bases)
+        for index,base in enumerate(bases+[{key:original[key] for key in PYTHON_FILES}]):
+            source,library=directory/('stage'+str(index)),directory/('base'+str(index))
+            source.mkdir();library.mkdir()
+            for key,body in compact.items():(source/key).write_bytes(body)
+            for key,body in base.items():(library/key).write_bytes(body)
+            reconstruct(source,library)
+            if any((source/key).read_bytes()!=original[key] for key in PYTHON_FILES):
+                raise ValueError('Compatibility reconstruction differs from canonical runtime')
+        return (directory/'delivery'/NAMES[0]).stat().st_size
+
+
+if __name__=='__main__':
+    root=Path(__file__).resolve().parents[1]
+    print('Verified compact delivery bytes: '+str(verify_delivery(root/'outputs',root)))

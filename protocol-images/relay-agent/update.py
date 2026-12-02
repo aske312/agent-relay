@@ -107,6 +107,59 @@ def panel_fetch(source, selected, suffix, limit):
     return data
 
 
+def panel_piece(source, selected, suffix, start, end):
+    if selected not in ('stable', 'test') or not re.fullmatch(r'[0-9a-f]{64}\.tar\.gz', suffix):
+        raise ValueError('Invalid controller archive path')
+    if not 0 <= start <= end < 5*1024*1024 or end-start >= 8192:
+        raise ValueError('Invalid controller byte range')
+    request = urllib.request.Request(source['url']+'/'+selected+'/'+suffix,
+        headers={'Authorization':'Bearer '+source['credential'], 'X-Relay-ID':source['host_id'],
+                 'User-Agent':'relay-release-client', 'Range':f'bytes={start}-{end}'})
+    with urllib.request.build_opener(PanelRedirect()).open(request, timeout=15) as response:
+        header = response.headers.get('Content-Range', '')
+        match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', header)
+        if response.status != 206 or not match:
+            raise ValueError('Controller must return a bounded byte range')
+        first, last, total = map(int, match.groups())
+        if first != start or last != min(end, total-1) or not 0 < total <= 5*1024*1024:
+            raise ValueError('Controller returned a different byte range')
+        data = response.read(end-start+2)
+        if len(data) != last-first+1:
+            from http.client import IncompleteRead
+            raise IncompleteRead(data, last-first+1-len(data))
+        return data, total
+
+
+def panel_archive(source, selected, digest):
+    from http.client import HTTPException
+    from urllib.error import HTTPError
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+        raise ValueError('Invalid controller archive digest')
+    data = bytearray()
+    total = None
+    while total is None or len(data) < total:
+        for attempt in range(3):
+            try:
+                piece, observed = panel_piece(source, selected, digest[7:]+'.tar.gz', len(data),
+                                              min(len(data)+8191, 5*1024*1024-1))
+                break
+            except HTTPError:
+                raise
+            except (OSError, HTTPException):
+                if attempt == 2: raise
+        if total is not None and observed != total:
+            raise ValueError('Controller archive changed between ranges')
+        if not piece or len(piece) > 8192:
+            raise ValueError('Invalid controller archive chunk')
+        total = observed
+        data.extend(piece)
+        if len(data) > total:
+            raise ValueError('Controller archive exceeds declared size')
+    if 'sha256:'+hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError('Controller archive checksum mismatch')
+    return bytes(data)
+
+
 def panel_release(source, selected):
     envelope = json.loads(panel_fetch(source, selected, 'metadata', 16384))
     return signed_metadata(envelope, selected)
@@ -373,7 +426,7 @@ def main():
                 if request: raise ValueError('Installed package version is inconsistent')
                 publish_status({'state': 'current', 'version': previous.get('version', '')})
                 return
-            data = panel_fetch(source, selected, asset['digest'][7:]+'.tar.gz', 5*1024*1024) if source else (asset['_archive'] if selected == 'test' else fetch(asset['url'], 5 * 1024 * 1024))
+            data = panel_archive(source, selected, asset['digest']) if source else (asset['_archive'] if selected == 'test' else fetch(asset['url'], 5 * 1024 * 1024))
             if 'sha256:' + hashlib.sha256(data).hexdigest() != asset['digest']:
                 raise ValueError('Release checksum mismatch')
             with tempfile.TemporaryDirectory(prefix='vps-relay-update-') as folder:

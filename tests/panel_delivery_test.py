@@ -11,7 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 
 SOURCE = Path(__file__).resolve().parents[1]/'protocol-images/relay-agent'
 spec = importlib.util.spec_from_file_location('panel_updates', SOURCE/'update.py')
@@ -69,7 +69,8 @@ class PanelDeliveryTests(unittest.TestCase):
             stack.enter_context(patch.object(updates, 'open', side_effect=lambda path, *args, **kw:
                 open(root/'lock' if str(path).startswith('/run/lock/') else path, *args, **kw), create=True))
             stack.enter_context(patch.dict(sys.modules, {'fcntl': SimpleNamespace(flock=lambda *_:None, LOCK_EX=2, LOCK_NB=4)}))
-            network = stack.enter_context(patch.object(updates, 'panel_fetch', side_effect=[json.dumps(signed).encode(), data]))
+            network = stack.enter_context(patch.object(updates, 'panel_fetch', return_value=json.dumps(signed).encode()))
+            download = stack.enter_context(patch.object(updates, 'panel_archive', return_value=data))
             public = stack.enter_context(patch.object(updates, 'fetch', side_effect=AssertionError('Public fallback forbidden')))
             def unpack(archive, stage, selected):
                 (stage/'manifest.json').write_text(json.dumps({'version': metadata['version'],
@@ -86,7 +87,7 @@ class PanelDeliveryTests(unittest.TestCase):
             stack.enter_context(patch.object(updates.subprocess, 'run', side_effect=run))
             try: updates.main()
             except SystemExit: pass
-            return installs, network.call_count, public.call_count
+            return installs, network.call_count+download.call_count, public.call_count
 
     def test_daily_worker_installs_only_signed_matching_package_and_preserves_settings(self):
         value = self.metadata()
@@ -136,6 +137,55 @@ class PanelDeliveryTests(unittest.TestCase):
         self.assertLess(updates.release_order('v1.6.13-rc.2'), updates.release_order('v1.6.13-rc.10'))
         self.assertLess(updates.release_order('v1.6.13-rc.10'), updates.release_order('v1.6.13'))
         self.assertLess(updates.release_order('v1.6.13'), updates.release_order('v1.6.14-rc.1'))
+
+
+class RangeDeliveryTests(unittest.TestCase):
+    def test_large_archive_download_uses_small_independent_ranges_and_validates_final_digest(self):
+        data=bytes(range(256))*200
+        digest='sha256:'+hashlib.sha256(data).hexdigest()
+        ranges=[]
+        def part(source, selected, suffix, start, end):
+            self.assertLessEqual(end-start+1,8192)
+            self.assertEqual(suffix,digest[7:]+'.tar.gz')
+            ranges.append((start,end))
+            return data[start:end+1],len(data)
+        with patch.object(updates,'panel_piece',side_effect=part):
+            self.assertEqual(updates.panel_archive({},'stable',digest),data)
+        self.assertEqual(len(ranges),7)
+        self.assertEqual(ranges[0],(0,8191))
+
+    def test_ranges_reject_ignored_or_mixed_responses_before_installation(self):
+        source={'url':'https://controller.example/relay-agent/releases','credential':'a'*64,'host_id':'b'*32}
+        for status, header, data in [(200,'',b'x'*8192),(206,'bytes 1-8192/9000',b'x'*8192),
+                (206,'bytes 0-8191/6000000',b'x'*8192),(206,'bytes 0-8191/9000',b'x'*200)]:
+            response=MagicMock();response.status=status;response.headers={'Content-Range':header};response.read.return_value=data
+            response.__enter__.return_value=response
+            opener=MagicMock();opener.open.return_value=response
+            with patch.object(updates.urllib.request,'build_opener',return_value=opener),self.assertRaises(Exception):
+                updates.panel_piece(source,'stable','c'*64+'.tar.gz',0,8191)
+        response=MagicMock();response.status=206;response.headers={'Content-Range':'bytes 0-8191/9000'};response.read.return_value=b'x'*8192
+        response.__enter__.return_value=response
+        opener=MagicMock();opener.open.return_value=response
+        with patch.object(updates.urllib.request,'build_opener',return_value=opener):
+            data,total=updates.panel_piece(source,'stable','c'*64+'.tar.gz',0,8191)
+        self.assertEqual((len(data),total),(8192,9000))
+        request=opener.open.call_args.args[0]
+        self.assertEqual(request.get_header('Range'),'bytes=0-8191')
+        self.assertEqual(request.get_header('Authorization'),'Bearer '+'a'*64)
+
+    def test_only_read_failures_are_retried_and_corrupted_or_mixed_archives_are_rejected(self):
+        from urllib.error import HTTPError
+        data=b'complete';digest='sha256:'+hashlib.sha256(data).hexdigest()
+        with patch.object(updates,'panel_piece',side_effect=[TimeoutError(),(data,len(data))]) as get:
+            self.assertEqual(updates.panel_archive({},'stable',digest),data)
+            self.assertEqual(get.call_count,2)
+        with patch.object(updates,'panel_piece',side_effect=HTTPError('https://controller.example',401,'denied',{},None)) as get:
+            with self.assertRaises(HTTPError):updates.panel_archive({},'stable',digest)
+            self.assertEqual(get.call_count,1)
+        with patch.object(updates,'panel_piece',return_value=(b'changed',7)):
+            with self.assertRaises(ValueError):updates.panel_archive({},'stable',digest)
+        with patch.object(updates,'panel_piece',side_effect=[(b'x'*8192,9000),(b'x'*808,9001)]):
+            with self.assertRaises(ValueError):updates.panel_archive({},'stable',digest)
 
 
 if __name__ == '__main__': unittest.main()
