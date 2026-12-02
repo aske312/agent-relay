@@ -95,9 +95,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name == 'test-agent' && 'agent-test-latest' || 'agent-latest' }}
+          RELEASE_PRERELEASE: ${{ github.ref_name == 'test-agent' && 'true' || 'false' }}
         run: |
-          gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --title 'Relay Agent' --notes 'Published after Agent verification.' --target "$GITHUB_SHA" --prerelease
+          gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --title 'Relay Agent' --notes 'Published after Agent verification.' --target "$GITHUB_SHA" --prerelease="$RELEASE_PRERELEASE" --latest=false
           gh release upload "$RELEASE_TAG" relay-agent.tar.gz --clobber
           gh release upload "$RELEASE_TAG" relay-agent-version.json --clobber
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
-          gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA"
+          gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA" --prerelease="$RELEASE_PRERELEASE"
