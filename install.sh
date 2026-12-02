@@ -27,7 +27,14 @@ CDN_DOMAINS=()
 cleanup() { [[ -z "${WORK_DIR}" ]] || rm -rf -- "${WORK_DIR}"; }
 trap cleanup EXIT
 usage() {
-  printf 'Установка Relay Agent без панели: bash install-agent.sh [--public-ip IPv4] [--api-port PORT] [--domain NAME ...] [--cdn-domain NAME ...]\n'
+  printf 'Установка Relay Agent без панели: bash install-agent.sh [--public-ip IPv4] [--api-port PORT] [--domain NAME ...] [--cdn-domain NAME ...] [--version]\n'
+}
+agent_version() {
+  for source in "${SCRIPT_DIR}/protocol-images/relay-agent/agent.py" "${SCRIPT_DIR}/../protocol-images/relay-agent/agent.py"; do
+    if [[ -f "${source}" ]]; then python3 "${source}" --version; return; fi
+  done
+  printf 'Agent sources are required to show the version.\n' >&2
+  return 1
 }
 while (($#)); do
   case "$1" in
@@ -47,6 +54,7 @@ while (($#)); do
       [[ $# -ge 2 ]] || { usage >&2; exit 2; }
       CDN_DOMAINS+=("$2"); shift 2 ;;
     --cdn-domain=*) CDN_DOMAINS+=("${1#*=}"); shift ;;
+    --version) agent_version; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Неизвестный параметр: %s\n' "$1" >&2; exit 2 ;;
   esac
@@ -103,6 +111,7 @@ if [[ ! -f "${SOURCE}/install.sh" || ! -f "${SOURCE}/agent.py" || ! -f "${SOURCE
   SOURCE="${candidates[0]}"
 fi
 printf 'Устанавливаем Relay Agent для %s…\n' "${PUBLIC_IP}"
+printf 'Relay Agent %s\n' "$(python3 "${SOURCE}/agent.py" --version)"
 RELAY_CDN_DOMAINS_JSON="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${CDN_DOMAINS[@]}")" RELAY_DOMAINS_JSON="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${DOMAINS[@]}")" RELAY_PUBLIC_IP="${PUBLIC_IP}" RELAY_API_PORT="${API_PORT}" bash "${SOURCE}/install.sh"
 printf '\nДанные для добавления в изолированную сеть (сохраните токен):\n'
 python3 /usr/local/lib/vps-control-relay-agent/credentials.py

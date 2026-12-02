@@ -22,6 +22,19 @@ spec.loader.exec_module(update)
 
 
 class PrivateRepositoryTests(unittest.TestCase):
+    def test_version_is_visible_and_commands_use_fenced_blocks(self):
+        version=json.loads((ROOT/'protocol-images/relay-agent/manifest.json').read_text())['version']
+        readme=(ROOT/'README.md').read_text(encoding='utf-8')
+        self.assertIn('['+version+'](protocol-images/relay-agent/manifest.json)',readme)
+        prose=re.sub(r'```bash\n.*?```','',readme,flags=re.S)
+        self.assertIsNone(re.search(r'`(?:sudo |python3 |bash |git |systemctl )',prose))
+        bash='C:/Program Files/Git/bin/bash.exe' if os.name=='nt' else shutil.which('bash')
+        if not bash or not Path(bash).exists(): self.skipTest('Requires Bash')
+        for name in ('install.sh','scripts/install-agent.sh'):
+            result=subprocess.run([bash,str(ROOT/name),'--version'],capture_output=True,text=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(result.stdout.strip(),version)
+
     def test_documentation_is_bilingual_and_stays_within_this_product(self):
         paths = [ROOT/'README.md', *(ROOT/'protocol-images/relay-agent').glob('*.md')]
         for path in paths:

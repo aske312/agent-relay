@@ -7,6 +7,9 @@ on:
     branches: [agent, test-agent]
 permissions:
   contents: read
+concurrency:
+  group: agent-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   stream-regressions:
     name: Stream regressions (Python ${{ matrix.python }})
@@ -54,6 +57,7 @@ jobs:
           python3 tests/relay_update_test.py
           python3 tests/private_repository_test.py
           python3 scripts/audit-migration.py --check
+          python3 tests/release_pipeline_test.py
       - name: Install twice in isolated namespaces without a panel
         run: |
           sudo python3 tests/relay_standalone_smoke.py .
@@ -63,42 +67,72 @@ jobs:
         run: sudo python3 tests/relay_update_smoke.py
       - name: Verify native runtime networking inside the Agent sandbox
         run: sudo python3 tests/relay_systemd_smoke.py
-  release:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/agent' || github.ref == 'refs/heads/test-agent')
+  plan:
     needs: [verify, stream-regressions, unsupported-python]
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_version: ${{ steps.version.outputs.release_version }}
+      channel: ${{ steps.version.outputs.channel }}
+      commit: ${{ steps.version.outputs.commit }}
+      tree: ${{ steps.version.outputs.tree }}
+      candidate_tag: ${{ steps.version.outputs.candidate_tag }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Select verified release identity
+        id: version
+        env:
+          RELEASE_CHANNEL: ${{ (github.ref_name == 'agent' || github.base_ref == 'agent') && 'production' || 'test' }}
+        run: python3 scripts/release-version.py --channel "$RELEASE_CHANNEL" --github-output "$GITHUB_OUTPUT" --json
+  package:
+    needs: plan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Build verified Agent archive
+        env:
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          PLAN_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+          PLAN_CHANNEL: ${{ needs.plan.outputs.channel }}
+          PLAN_COMMIT: ${{ needs.plan.outputs.commit }}
+          PLAN_TREE: ${{ needs.plan.outputs.tree }}
+          PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
+          PLAN_TAG: ${{ needs.plan.outputs.tag }}
+        run: python3 scripts/build-release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-release
+          path: outputs/relay-agent*
+          if-no-files-found: error
+          retention-days: 7
+  release:
+    if: github.event_name == 'push'
+    needs: [plan, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     concurrency: agent-release-${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7
-      - name: Package tested Agent
-        env:
-          SOURCE_BRANCH: ${{ github.ref_name }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          path = Path('protocol-images/relay-agent/manifest.json')
-          value = json.loads(path.read_text()); value['source_branch'] = os.environ['SOURCE_BRANCH']
-          path.write_text(json.dumps(value))
-          PY
-          tar -czf relay-agent.tar.gz -C protocol-images/relay-agent agent.py addresses.py credentials.py manifest.json install.sh uninstall.sh update.py
-          python3 - <<'PY'
-          import hashlib, json
-          from pathlib import Path
-          version = json.loads(Path('protocol-images/relay-agent/manifest.json').read_text())['version']
-          digest = 'sha256:' + hashlib.sha256(Path('relay-agent.tar.gz').read_bytes()).hexdigest()
-          Path('relay-agent-version.json').write_text(json.dumps({'version': version, 'digest': digest}))
-          PY
-      - name: Publish Agent update
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v5
+        with:
+          name: agent-release
+          path: outputs
+      - name: Publish versioned Agent release and update channel
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name == 'test-agent' && 'agent-test-latest' || 'agent-latest' }}
-          RELEASE_PRERELEASE: ${{ github.ref_name == 'test-agent' && 'true' || 'false' }}
-        run: |
-          gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --title 'Relay Agent' --notes 'Published after Agent verification.' --target "$GITHUB_SHA" --prerelease="$RELEASE_PRERELEASE" --latest=false
-          gh release upload "$RELEASE_TAG" relay-agent.tar.gz --clobber
-          gh release upload "$RELEASE_TAG" relay-agent-version.json --clobber
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
-          gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA" --prerelease="$RELEASE_PRERELEASE"
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          PLAN_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+          PLAN_CHANNEL: ${{ needs.plan.outputs.channel }}
+          PLAN_COMMIT: ${{ needs.plan.outputs.commit }}
+          PLAN_TREE: ${{ needs.plan.outputs.tree }}
+          PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
+          PLAN_TAG: ${{ needs.plan.outputs.tag }}
+        run: python3 scripts/publish-release.py
