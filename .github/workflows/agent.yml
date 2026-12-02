@@ -2,9 +2,9 @@ name: Verify standalone Agent installer
 on:
   workflow_dispatch:
   push:
-    branches: [agent, test-agent]
+    branches: [pro, test-pro]
   pull_request:
-    branches: [agent, test-agent]
+    branches: [pro, test-pro]
 permissions:
   contents: read
 jobs:
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.12']
+        python: ['3.10', '3.11', '3.12']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
@@ -30,14 +30,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
-        with:
-          ref: installer
-          path: .runtime/installer
       - name: Check installer routing to Agent
         run: |
-          bash -n .runtime/installer/install.sh
-          sudo python3 tests/installer_routing_test.py
+          bash -n tests/fixtures/installer/install.sh
+          sudo env INSTALLER_SOURCE_DIR=tests/fixtures/installer python3 tests/installer_routing_test.py
       - name: Check shell syntax and credentials export
         run: |
           bash -n install.sh scripts/install-agent.sh protocol-images/relay-agent/install.sh protocol-images/relay-agent/uninstall.sh
@@ -47,6 +43,7 @@ jobs:
           python3 tests/relay_security_test.py
           python3 tests/relay_activation_test.py
           python3 tests/relay_update_test.py
+          python3 tests/private_repository_test.py
       - name: Install twice in isolated namespaces without a panel
         run: |
           sudo python3 tests/relay_standalone_smoke.py .
@@ -57,7 +54,7 @@ jobs:
       - name: Verify native runtime networking inside the Agent sandbox
         run: sudo python3 tests/relay_systemd_smoke.py
   release:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/agent' || github.ref == 'refs/heads/test-agent')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/pro' || github.ref == 'refs/heads/test-pro')
     needs: [verify, stream-regressions]
     runs-on: ubuntu-24.04
     permissions:
@@ -87,7 +84,7 @@ jobs:
       - name: Publish Agent update
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name == 'test-agent' && 'agent-test-latest' || 'agent-latest' }}
+          RELEASE_TAG: ${{ github.ref_name == 'test-pro' && 'agent-test-latest' || 'agent-latest' }}
         run: |
           gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --title 'Relay Agent' --notes 'Published after Agent verification.' --target "$GITHUB_SHA" --prerelease
           gh release upload "$RELEASE_TAG" relay-agent.tar.gz --clobber

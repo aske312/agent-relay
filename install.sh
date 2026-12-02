@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPOSITORY="${VPS_CONTROL_REPOSITORY:-https://github.com/aske312/relay-service}"
-BRANCH="${VPS_CONTROL_BRANCH:-agent}"
+REPOSITORY="${VPS_CONTROL_REPOSITORY:-https://github.com/aske312/agent-relay}"
+BRANCH="${VPS_CONTROL_BRANCH:-test-pro}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR=""
 PUBLIC_IP=""

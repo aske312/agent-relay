@@ -11,12 +11,15 @@ import tempfile
 import time
 import stat
 import urllib.request
+import urllib.parse
 from datetime import datetime, timezone
 
 ROOT = Path('/etc/vps-control-relay-agent')
 STATE = Path('/var/lib/vps-control-relay-agent')
-RELEASE = 'https://api.github.com/repos/aske312/relay-service/releases/tags/agent-latest'
-ASSET_PREFIX = 'https://github.com/aske312/relay-service/releases/download/agent-latest/'
+REPOSITORY = 'aske312/agent-relay'
+API_PREFIX = 'https://api.github.com/repos/' + REPOSITORY + '/'
+RELEASE = API_PREFIX + 'releases/tags/agent-latest'
+ASSET_PREFIX = 'https://github.com/' + REPOSITORY + '/releases/download/agent-latest/'
 FILES = {'agent.py', 'addresses.py', 'credentials.py', 'manifest.json', 'install.sh', 'uninstall.sh', 'update.py'}
 
 
@@ -27,9 +30,42 @@ def channel():
     return value['channel']
 
 
+def github_token():
+    path = ROOT / 'github-token'
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        return ''
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096 or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError('GitHub credential must be a root-owned regular file with mode 0600')
+        token = stream.read(4097).decode('ascii').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_]{20,4096}', token):
+        raise ValueError('Invalid GitHub credential')
+    return token
+
+
+class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        target = urllib.parse.urlsplit(new_url)
+        if target.scheme != 'https' or target.username or target.password:
+            raise ValueError('Release redirect requires HTTPS')
+        redirected = super().redirect_request(request, response, code, message, headers, new_url)
+        if redirected and urllib.parse.urlsplit(request.full_url).netloc != target.netloc:
+            redirected.remove_header('Authorization')
+        return redirected
+
+
 def fetch(url, limit):
-    request = urllib.request.Request(url, headers={'User-Agent': 'vps-control-relay-updater', 'Accept': 'application/vnd.github+json'})
-    with urllib.request.urlopen(request, timeout=45) as response:
+    if not url.startswith(API_PREFIX):
+        raise ValueError('Release download must use this repository API')
+    headers = {'User-Agent': 'vps-control-relay-updater', 'Accept': 'application/octet-stream' if '/releases/assets/' in url else 'application/vnd.github+json'}
+    token = github_token()
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.build_opener(ReleaseRedirect()).open(request, timeout=45) as response:
         data = response.read(limit + 1)
     if len(data) > limit:
         raise ValueError('Release size limit')
@@ -47,6 +83,8 @@ def release_asset(release, selected='stable'):
     asset = assets[0]
     if asset.get('browser_download_url') != prefix + 'relay-agent.tar.gz' or not re.fullmatch(r'sha256:[0-9a-f]{64}', asset.get('digest', '')):
         raise ValueError('Invalid release digest or source')
+    if not re.fullmatch(re.escape(API_PREFIX) + r'releases/assets/[1-9]\d*', asset.get('url', '')):
+        raise ValueError('Missing repository asset API URL')
     return asset
 
 
@@ -60,7 +98,8 @@ def unpack(archive, destination, selected='stable'):
                 raise ValueError('Unsafe release member')
             (destination / member.name).write_bytes(source.extractfile(member).read())
     manifest = json.loads((destination / 'manifest.json').read_text())
-    if manifest.get('id') != 'relay-agent' or manifest.get('source_branch') != ('test-agent' if selected == 'test' else 'agent') or not re.fullmatch(r'\d+\.\d+\.\d+', manifest.get('version', '')):
+    branches = ('test-agent', 'test-pro') if selected == 'test' else ('agent', 'pro')
+    if manifest.get('id') != 'relay-agent' or manifest.get('source_branch') not in branches or not re.fullmatch(r'\d+\.\d+\.\d+', manifest.get('version', '')):
         raise ValueError('Invalid Agent manifest')
     subprocess.run(['python3', '-m', 'py_compile', *[str(destination / name) for name in FILES if name.endswith('.py')]], check=True, capture_output=True)
     subprocess.run(['bash', '-n', str(destination / 'install.sh')], check=True, capture_output=True)
@@ -148,7 +187,7 @@ def main():
                 if request: raise ValueError('Installed package version is inconsistent')
                 publish_status({'state': 'current', 'version': previous.get('version', '')})
                 return
-            data = fetch(asset['browser_download_url'], 5 * 1024 * 1024)
+            data = fetch(asset['url'], 5 * 1024 * 1024)
             if 'sha256:' + hashlib.sha256(data).hexdigest() != asset['digest']:
                 raise ValueError('Release checksum mismatch')
             with tempfile.TemporaryDirectory(prefix='vps-relay-update-') as folder:

@@ -236,9 +236,9 @@ import json, os, sys
 from pathlib import Path
 path = Path(sys.argv[1])
 branch = os.environ.get('VPS_CONTROL_BRANCH', '')
-if branch in ('agent', 'test-agent') or not path.exists():
+if branch in ('agent', 'test-agent', 'pro', 'test-pro') or not path.exists():
     branch = branch or json.loads(Path(sys.argv[2]).read_text())['source_branch']
-    value = {'channel': 'test' if branch == 'test-agent' else 'stable'}
+    value = {'channel': 'test' if branch in ('test-agent', 'test-pro') else 'stable'}
     temporary = path.with_suffix('.new')
     temporary.write_text(json.dumps(value))
     temporary.chmod(0o640)

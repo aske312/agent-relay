@@ -1,0 +1,2 @@
+# Relay Agent and its tests use only the Python standard library.
+# No third-party pip packages are required.

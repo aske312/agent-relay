@@ -18,7 +18,7 @@ spec.loader.exec_module(update)
 
 class UpdateTests(unittest.TestCase):
     def test_test_channel_cannot_consume_stable_assets_and_stable_cannot_consume_test(self):
-        asset = {'name': 'relay-agent.tar.gz', 'browser_download_url': update.ASSET_PREFIX.replace('agent-latest/', 'agent-test-latest/')+'relay-agent.tar.gz', 'digest': 'sha256:'+'a'*64}
+        asset = {'name': 'relay-agent.tar.gz', 'url': update.API_PREFIX+'releases/assets/123', 'browser_download_url': update.ASSET_PREFIX.replace('agent-latest/', 'agent-test-latest/')+'relay-agent.tar.gz', 'digest': 'sha256:'+'a'*64}
         release = {'tag_name': 'agent-test-latest', 'assets': [asset]}
         self.assertEqual(update.release_asset(release, 'test'), asset)
         with self.assertRaises(ValueError): update.release_asset(release)
@@ -44,7 +44,7 @@ class UpdateTests(unittest.TestCase):
             data = archive.read_bytes(); digest = 'sha256:'+hashlib.sha256(data).hexdigest()
             request = {'id':'a'*32,'version':'9.0.0','digest':digest,'requested_at':__import__('time').time()}
             (root/'update-request.json').write_text(json.dumps(request))
-            release = {'tag_name':'agent-latest','assets':[{'name':'relay-agent.tar.gz','browser_download_url':update.ASSET_PREFIX+'relay-agent.tar.gz','digest':digest}]}
+            release = {'tag_name':'agent-latest','assets':[{'name':'relay-agent.tar.gz','url':update.API_PREFIX+'releases/assets/123','browser_download_url':update.ASSET_PREFIX+'relay-agent.tar.gz','digest':digest}]}
             for attribute, value in [('ROOT',root),('STATE',root)]: stack.enter_context(patch.object(update,attribute,value))
             stack.enter_context(patch.object(update.os,'geteuid',return_value=0,create=True))
             stack.enter_context(patch.object(update,'open',side_effect=lambda path,*args,**kwargs: open(root/'lock' if str(path)=='/run/lock/vps-control-relay-update.lock' else path,*args,**kwargs),create=True))
@@ -85,7 +85,7 @@ class UpdateTests(unittest.TestCase):
     def test_checksum_failure_never_runs_installer_or_marks_release_installed(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder); (root/'updates.json').write_text('{"enabled":true}')
-            release = {'tag_name': 'agent-latest', 'assets': [{'name': 'relay-agent.tar.gz', 'browser_download_url': update.ASSET_PREFIX+'relay-agent.tar.gz', 'digest': 'sha256:'+'0'*64}]}
+            release = {'tag_name': 'agent-latest', 'assets': [{'name': 'relay-agent.tar.gz', 'url': update.API_PREFIX+'releases/assets/123', 'browser_download_url': update.ASSET_PREFIX+'relay-agent.tar.gz', 'digest': 'sha256:'+'0'*64}]}
             with patch.object(update, 'ROOT', root), patch.object(update.os, 'geteuid', return_value=0, create=True), patch('builtins.open', unittest.mock.mock_open()), patch.dict(sys.modules, {'fcntl': SimpleNamespace(flock=lambda *_: None, LOCK_EX=2, LOCK_NB=4)}), patch.object(update, 'fetch', side_effect=[json.dumps(release).encode(), b'corrupted release']), patch.object(update, 'publish_status') as status, patch.object(update.subprocess, 'run') as run, self.assertRaises(SystemExit):
                 update.main()
             run.assert_not_called()
@@ -93,7 +93,7 @@ class UpdateTests(unittest.TestCase):
             self.assertFalse((root/'installed-release.json').exists())
 
     def test_release_requires_exact_source_and_github_digest(self):
-        asset = {'name': 'relay-agent.tar.gz', 'browser_download_url': update.ASSET_PREFIX + 'relay-agent.tar.gz', 'digest': 'sha256:' + 'a' * 64}
+        asset = {'name': 'relay-agent.tar.gz', 'url': update.API_PREFIX+'releases/assets/123', 'browser_download_url': update.ASSET_PREFIX + 'relay-agent.tar.gz', 'digest': 'sha256:' + 'a' * 64}
         release = {'tag_name': 'agent-latest', 'assets': [asset]}
         self.assertEqual(update.release_asset(release), asset)
         for change in ({'browser_download_url': 'https://evil.example/archive'}, {'digest': ''}, {'digest': 'sha256:bad'}):
@@ -124,10 +124,10 @@ class UpdateTests(unittest.TestCase):
             stage = root / 'stage'; stage.mkdir()
             if __import__('os').name == 'nt':
                 with patch.object(update.subprocess, 'run') as run:
-                    update.unpack(archive, stage)
+                    update.unpack(archive, stage, 'test')
                 self.assertEqual(run.call_count, 2)
             else:
-                update.unpack(archive, stage)
+                update.unpack(archive, stage, 'test')
             self.assertEqual(json.loads((stage/'manifest.json').read_text())['id'], 'relay-agent')
 
 

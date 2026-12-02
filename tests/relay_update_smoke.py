@@ -51,7 +51,7 @@ def main():
         with tarfile.open(archive,'w:gz') as stream:
             for item in stage.iterdir(): stream.add(item,arcname=item.name)
         digest = 'sha256:'+hashlib.sha256(archive.read_bytes()).hexdigest()
-        release = {'tag_name':'agent-latest','assets':[{'name':'relay-agent.tar.gz','browser_download_url':'https://github.com/aske312/relay-service/releases/download/agent-latest/relay-agent.tar.gz','digest':digest}]}
+        release = {'tag_name':'agent-latest','assets':[{'name':'relay-agent.tar.gz','url':'https://api.github.com/repos/aske312/agent-relay/releases/assets/123','browser_download_url':'https://github.com/aske312/agent-relay/releases/download/agent-latest/relay-agent.tar.gz','digest':digest}]}
         (root/'release.json').write_text(json.dumps(release))
         wrapper = root/'worker.py'
         wrapper.write_text('import sys,json\nfrom pathlib import Path\nsys.path.insert(0,'+repr(str(library))+')\nimport update\nupdate.ROOT=Path('+repr(str(config))+')\nupdate.STATE=Path('+repr(str(state))+')\nupdate.fetch=lambda url,limit: Path('+repr(str(root))+',"release.json" if url==update.RELEASE else "release.tar.gz").read_bytes()\nupdate.main()\n')
