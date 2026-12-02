@@ -1,6 +1,6 @@
 # Relay Agent
 
-**Версия / Version:** [1.6.11](protocol-images/relay-agent/manifest.json)
+**Версия / Version:** [1.6.12](protocol-images/relay-agent/manifest.json)
 
 ## RU
 
@@ -25,12 +25,6 @@ sudo systemctl status vps-control-relay-agent
 ```bash
 sudo python3 /usr/local/lib/vps-control-relay-agent/credentials.py
 ```
-
-**Выпуски.** Ветка `test-agent` создаёт `agent-vX.Y.Z-rc.N`,
-ветка `agent` — `agent-vX.Y.Z`. Указатели обновлений сохраняются.
-Для приватных обновлений нужен токен чтения этого репозитория в
-`/etc/vps-control-relay-agent/github-token`: `root:root`, `0600`.
-Обновления проверяются ежедневно; настройки и маршруты сохраняются.
 
 **Проверки.** Зависимости перечислены в [dependencies.json](dependencies.json).
 
@@ -67,12 +61,6 @@ sudo systemctl status vps-control-relay-agent
 ```bash
 sudo python3 /usr/local/lib/vps-control-relay-agent/credentials.py
 ```
-
-**Releases.** `test-agent` publishes `agent-vX.Y.Z-rc.N`;
-`agent` publishes `agent-vX.Y.Z`. Update aliases remain available.
-Private updates require a read-only token for this repository in
-`/etc/vps-control-relay-agent/github-token`: `root:root`, `0600`.
-Updates are checked daily; settings and routes are preserved.
 
 **Tests.** Dependencies are listed in [dependencies.json](dependencies.json).
 

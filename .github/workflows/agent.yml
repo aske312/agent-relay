@@ -90,7 +90,14 @@ jobs:
   package:
     needs: plan
     runs-on: ubuntu-24.04
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
     steps:
+      - name: Select artifact identity
+        id: artifact
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: echo "name=${RELEASE_TAG}-attempt.${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -106,16 +113,17 @@ jobs:
         run: python3 scripts/build-release.py
       - uses: actions/upload-artifact@v4
         with:
-          name: agent-release
+          name: ${{ steps.artifact.outputs.name }}
           path: outputs/relay-agent*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 90
   release:
     if: github.event_name == 'push'
     needs: [plan, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     concurrency: agent-release-${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7
@@ -123,9 +131,9 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v5
         with:
-          name: agent-release
+          name: ${{ needs.package.outputs.artifact_name }}
           path: outputs
-      - name: Publish versioned Agent release and update channel
+      - name: Publish stable release or register test artifact
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN_VERSION: ${{ needs.plan.outputs.version }}
