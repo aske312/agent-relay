@@ -2,8 +2,23 @@
 set -Eeuo pipefail
 
 REPOSITORY="${VPS_CONTROL_REPOSITORY:-https://github.com/aske312/agent-relay}"
-BRANCH="${VPS_CONTROL_BRANCH:-test-pro}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+BRANCH="${VPS_CONTROL_BRANCH:-$(git -C "${SCRIPT_DIR}" branch --show-current 2>/dev/null || true)}"
+if [[ -z "${BRANCH}" ]] && command -v python3 >/dev/null; then
+  for source_manifest in "${SCRIPT_DIR}/protocol-images/relay-agent/manifest.json" "${SCRIPT_DIR}/../protocol-images/relay-agent/manifest.json"; do
+    if [[ -f "${source_manifest}" ]]; then
+      BRANCH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_branch"])' "${source_manifest}")"
+      break
+    fi
+  done
+fi
+case "${BRANCH}" in
+  agent|test-agent) ;;
+  test-pro) BRANCH=test-agent ;;
+  pro|'') BRANCH=agent ;;
+  *) printf 'Use agent or test-agent as the source branch.\n' >&2; exit 2 ;;
+esac
+export VPS_CONTROL_BRANCH="${BRANCH}"
 WORK_DIR=""
 PUBLIC_IP=""
 API_PORT=""
@@ -12,7 +27,7 @@ CDN_DOMAINS=()
 cleanup() { [[ -z "${WORK_DIR}" ]] || rm -rf -- "${WORK_DIR}"; }
 trap cleanup EXIT
 usage() {
-  printf 'Установка relay.example Relay Agent без панели: bash install-agent.sh [--public-ip IPv4] [--api-port PORT] [--domain NAME ...] [--cdn-domain NAME ...]\n'
+  printf 'Установка Relay Agent без панели: bash install-agent.sh [--public-ip IPv4] [--api-port PORT] [--domain NAME ...] [--cdn-domain NAME ...]\n'
 }
 while (($#)); do
   case "$1" in
@@ -87,7 +102,7 @@ if [[ ! -f "${SOURCE}/install.sh" || ! -f "${SOURCE}/agent.py" || ! -f "${SOURCE
     || { printf 'Архив не содержит Relay Agent.\n' >&2; exit 1; }
   SOURCE="${candidates[0]}"
 fi
-printf 'Устанавливаем relay.example Relay Agent для %s…\n' "${PUBLIC_IP}"
+printf 'Устанавливаем Relay Agent для %s…\n' "${PUBLIC_IP}"
 RELAY_CDN_DOMAINS_JSON="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${CDN_DOMAINS[@]}")" RELAY_DOMAINS_JSON="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${DOMAINS[@]}")" RELAY_PUBLIC_IP="${PUBLIC_IP}" RELAY_API_PORT="${API_PORT}" bash "${SOURCE}/install.sh"
 printf '\nДанные для добавления в изолированную сеть (сохраните токен):\n'
 python3 /usr/local/lib/vps-control-relay-agent/credentials.py

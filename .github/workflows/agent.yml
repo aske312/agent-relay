@@ -2,9 +2,9 @@ name: Verify standalone Agent installer
 on:
   workflow_dispatch:
   push:
-    branches: [pro, test-pro]
+    branches: [agent, test-agent]
   pull_request:
-    branches: [pro, test-pro]
+    branches: [agent, test-agent]
 permissions:
   contents: read
 jobs:
@@ -53,6 +53,7 @@ jobs:
           python3 tests/relay_activation_test.py
           python3 tests/relay_update_test.py
           python3 tests/private_repository_test.py
+          python3 scripts/audit-migration.py --check
       - name: Install twice in isolated namespaces without a panel
         run: |
           sudo python3 tests/relay_standalone_smoke.py .
@@ -63,7 +64,7 @@ jobs:
       - name: Verify native runtime networking inside the Agent sandbox
         run: sudo python3 tests/relay_systemd_smoke.py
   release:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/pro' || github.ref == 'refs/heads/test-pro')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/agent' || github.ref == 'refs/heads/test-agent')
     needs: [verify, stream-regressions, unsupported-python]
     runs-on: ubuntu-24.04
     permissions:
@@ -93,7 +94,7 @@ jobs:
       - name: Publish Agent update
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name == 'test-pro' && 'agent-test-latest' || 'agent-latest' }}
+          RELEASE_TAG: ${{ github.ref_name == 'test-agent' && 'agent-test-latest' || 'agent-latest' }}
         run: |
           gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --title 'Relay Agent' --notes 'Published after Agent verification.' --target "$GITHUB_SHA" --prerelease
           gh release upload "$RELEASE_TAG" relay-agent.tar.gz --clobber

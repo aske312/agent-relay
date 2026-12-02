@@ -1,66 +1,45 @@
 # Relay Agent
 
-Приватный самостоятельный репозиторий Relay Agent для relay.example. Передаёт TCP/UDP
-по схеме клиент → Relay → VPS и управляется панелью PRO через API v1.
+## RU
 
-## Установка
+Агент пересылки TCP/UDP с защищённым API управления.
 
-Debian/Ubuntu, Python 3.11+, systemd, публичный IPv4 и root.
-Подходят штатные Python в Debian 12/13 и Ubuntu 24.04+.
-Получите репозиторий через свою SSH-авторизацию GitHub и установите локальную копию:
+Требования: Debian/Ubuntu, Python 3.11+, systemd, публичный IPv4 и root.
+После авторизованного клонирования репозитория:
 
 ```bash
-git clone --branch test-pro git@github.com:aske312/agent-relay.git
-cd agent-relay
-sudo bash install.sh --public-ip YOUR_PUBLIC_IPV4
+sudo bash install.sh --public-ip PUBLIC_IPV4
+sudo systemctl status vps-control-relay-agent
+sudo python3 /usr/local/lib/vps-control-relay-agent/credentials.py
 ```
 
-Дополнительные параметры: `--api-port PORT`, `--domain NAME`, `--cdn-domain NAME`.
-JSON, выданный установщиком, добавьте в панель PRO. Он содержит секретный токен Agent.
-Повторный вывод: `sudo python3 /usr/local/lib/vps-control-relay-agent/credentials.py`.
+Сохраните выданные параметры подключения: они содержат секретный токен.
+Параметры установки: `--api-port`, `--domain`, `--cdn-domain`.
 
-## Приватные обновления
+Ветки: `agent` — стабильная, `test-agent` — разработка.
+Обновления проверяются ежедневно. Для приватных выпусков нужен токен чтения
+этого репозитория в `/etc/vps-control-relay-agent/github-token`,
+владелец `root:root`, права `0600`. Конфигурация и маршруты сохраняются.
 
-Сборки создаются в этом репозитории после тестов. `test-pro` публикует
-`agent-test-latest`; production-ветка `pro` использует `agent-latest`.
-Новые установки из `test-pro` выбирают тестовый канал.
+Зависимости: [dependencies.json](dependencies.json).
+Проверки: `python3 -m unittest discover -s tests -p '*_test.py'`.
+Удаление агента и его данных: `sudo bash protocol-images/relay-agent/uninstall.sh`.
 
-Для скачивания приватных релизов разместите на сервере отдельный GitHub token
-с правом Contents: read только для `aske312/agent-relay` в файле
-`/etc/vps-control-relay-agent/github-token`, владелец `root:root`, права `0600`.
-Передавайте его через свой менеджер секретов; файл не входит в исходники,
-архивы релиза или экспорт настроек Agent. Учётные данные GitHub и токен API Agent
-имеют разное назначение. При отсутствии доступа обновление завершается ошибкой,
-действующая установка сохраняется. Проверка обновлений выполняется ежедневно.
+## EN
 
-## Зависимости и проверки
+TCP/UDP forwarding agent with an authenticated management API.
 
-Python 3.11+ и стандартная библиотека; сторонних pip-пакетов нет.
-Системные пакеты и закреплённые версии/контрольные суммы дополнительного
-sing-box перечислены в `dependencies.json`. Native transport загружает sing-box
-только при его использовании и проверяет SHA-256. Сторонний исходный код:
-https://github.com/SagerNet/sing-box.
+Requirements: Debian/Ubuntu, Python 3.11+, systemd, public IPv4 and root.
+After cloning the repository with authentication, run the commands above.
+Keep the exported connection settings private: they contain a secret token.
+Installer options: `--api-port`, `--domain`, `--cdn-domain`.
 
-```bash
-python3 -m unittest discover -s tests -p '*_test.py'
-```
+Branches: `agent` is stable; `test-agent` is development.
+Updates are checked daily. Private releases require a read-only token for this
+repository in `/etc/vps-control-relay-agent/github-token`, owned by
+`root:root` with mode `0600`. Settings and routes are preserved.
 
-CI дополнительно проверяет установку и повторную установку в изолированных
-Linux namespaces, управление через systemd, ручное обновление, безопасность,
-TCP half-close, UDP, диагностику и активацию маршрутов. На Python 3.10 проверяется
-ранний отказ установщика до изменения служб и конфигурации.
-Проверка старого общего установщика использует локальный fixture,
-без загрузки другого репозитория.
+Dependencies: [dependencies.json](dependencies.json).
+Tests and removal commands are listed above; removal deletes the agent's data.
 
-## Параллельный перенос
-
-Источник: ветка `agent` репозитория `aske312/relay-service`, commit
-`fd5231b876c8fa697e99b29c717bf17d3fba5473`, Agent 1.6.8. Сохранены 59
-относящихся к продукту коммитов; при фильтрации истории их SHA изменились.
-Исходный репозиторий, его ветки, релизы и действующие установки сохранены.
-Версия 1.6.9 добавляет поддержку приватного источника и новых веток каналов.
-PRO продолжает получать старые публичные выпуски: переключение панели и
-действующих Relay выполняется отдельным этапом. Происхождение записано в
-`migration.json`. Версия Agent ведётся независимо от версии PRO.
-
-Лицензия [MIT](LICENSE).
+[MIT](LICENSE)

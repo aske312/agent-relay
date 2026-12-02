@@ -3,6 +3,9 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
 import stat
 import sys
@@ -19,6 +22,35 @@ spec.loader.exec_module(update)
 
 
 class PrivateRepositoryTests(unittest.TestCase):
+    def test_documentation_is_bilingual_and_stays_within_this_product(self):
+        paths = [ROOT/'README.md', *(ROOT/'protocol-images/relay-agent').glob('*.md')]
+        for path in paths:
+            text = path.read_text(encoding='utf-8')
+            with self.subTest(path=path.name):
+                self.assertIn('## RU', text)
+                self.assertIn('## EN', text)
+                self.assertIsNone(re.search(r'https?://|git@|relay-service|relay-service|\bPRO\b|\bLight\b', text, re.I))
+
+    def test_bootstrap_selects_agent_channels_and_exports_them(self):
+        bash = str(Path('C:/Program Files/Git/bin/bash.exe')) if os.name == 'nt' else shutil.which('bash')
+        if not bash or not Path(bash).exists(): self.skipTest('Requires Bash')
+        runtime = ROOT/'.runtime'; runtime.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=runtime) as folder:
+            script = Path(folder)/'channel.sh'
+            manifest = Path(folder)/'protocol-images/relay-agent/manifest.json'
+            manifest.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT/'protocol-images/relay-agent/manifest.json',manifest)
+            prefix = (ROOT/'install.sh').read_text().split('WORK_DIR=""', 1)[0]
+            script.write_text(prefix+'printf "%s|%s\\n" "$BRANCH" "$VPS_CONTROL_BRANCH"\n', newline='\n')
+            detected = subprocess.check_output(['git', 'branch', '--show-current'], cwd=ROOT, text=True).strip() or json.loads((ROOT/'protocol-images/relay-agent/manifest.json').read_text())['source_branch']
+            for value, expected in [('agent','agent'), ('test-agent','test-agent'), ('pro','agent'), ('test-pro','test-agent'), ('',detected)]:
+                env = {**os.environ, 'VPS_CONTROL_BRANCH':value}
+                result = subprocess.run([bash,str(script)],env=env,capture_output=True,text=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(result.stdout.strip(),expected+'|'+expected)
+            result = subprocess.run([bash,str(script)],env={**os.environ,'VPS_CONTROL_BRANCH':'invalid'},capture_output=True,text=True)
+            self.assertEqual(result.returncode,2)
+
     def test_installer_checks_python_before_mutation(self):
         for name, first_mutation in [('protocol-images/relay-agent/install.sh', 'mkdir -p /run/lock'), ('install.sh', 'apt-get -o'), ('scripts/install-agent.sh', 'apt-get -o')]:
             source = (ROOT/name).read_text()
