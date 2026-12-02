@@ -796,6 +796,30 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         for invalid in ({**body, 'version': relay.VERSION}, {**body, 'version': '1.0.0'}, {**body, 'command': 'reboot'}, {**body, 'digest': 'bad'}):
             with self.assertRaises(relay.RelayError): await self.agent.dispatch('PUT', '/v1/updates/'+identity, self.headers, invalid)
 
+    async def test_private_update_source_requires_bound_controller_and_preserves_settings(self):
+        source = {'url':'https://controller.example/relay-agent/releases', 'host_id':'a'*32, 'credential':'b'*64}
+        saved = self.agent.state_dir/'update-source.json'
+        (self.agent.config_dir/'updates.json').write_text('{"enabled":false}')
+        (self.agent.config_dir/'channel.json').write_text('{"channel":"test"}')
+        for headers, peer in [({}, '1.1.1.1'), (self.headers, '8.8.8.8')]:
+            with self.assertRaises(relay.RelayError):
+                await self.agent.dispatch('PUT', '/v1/update-source', headers, source, peer=peer)
+            self.assertFalse(saved.exists())
+        revision = self.agent.revision
+        for _ in range(2):
+            result = await self.agent.dispatch('PUT', '/v1/update-source', self.headers, source, peer='1.1.1.1')
+            self.assertEqual(result, {'configured':True})
+        self.assertEqual(json.loads(saved.read_text()), source)
+        self.assertEqual(self.agent.revision, revision)
+        status = await self.agent.dispatch('GET', '/v1/status', self.headers, {}, peer='1.1.1.1')
+        self.assertFalse(status['updates']['enabled'])
+        self.assertEqual(status['updates']['channel'], 'test')
+        self.assertIn('panel-update-source-v1', status['capabilities'])
+        self.assertNotIn(source['credential'], json.dumps(status))
+        with self.assertRaises(relay.RelayError):
+            await self.agent.dispatch('PUT', '/v1/update-source', self.headers, {**source, 'command':'reboot'}, peer='1.1.1.1')
+        self.assertEqual(json.loads(saved.read_text()), source)
+
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         root = Path(self.temp.name)

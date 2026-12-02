@@ -55,6 +55,8 @@ jobs:
           python3 tests/relay_security_test.py
           python3 tests/relay_activation_test.py
           python3 tests/relay_update_test.py
+          python3 tests/panel_delivery_test.py
+          python3 tests/delivery_publication_test.py
           python3 tests/private_repository_test.py
           python3 scripts/audit-migration.py --check
           python3 tests/release_pipeline_test.py
@@ -144,3 +146,14 @@ jobs:
           PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
           PLAN_TAG: ${{ needs.plan.outputs.tag }}
         run: python3 scripts/publish-release.py
+      - name: Publish signed private delivery package
+        env:
+          AGENT_RELEASE_SIGNING_KEY: ${{ secrets.AGENT_RELEASE_SIGNING_KEY }}
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
+          PLAN_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+          PLAN_CHANNEL: ${{ needs.plan.outputs.channel }}
+          PLAN_COMMIT: ${{ needs.plan.outputs.commit }}
+          PLAN_TREE: ${{ needs.plan.outputs.tree }}
+          PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
+          PLAN_TAG: ${{ needs.plan.outputs.tag }}
+        run: python3 scripts/publish-delivery.py

@@ -1,0 +1,141 @@
+"""Exercise signed controller updates and fail closed before root installation."""
+import base64
+from contextlib import ExitStack
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+SOURCE = Path(__file__).resolve().parents[1]/'protocol-images/relay-agent'
+spec = importlib.util.spec_from_file_location('panel_updates', SOURCE/'update.py')
+updates = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(updates)
+
+
+@unittest.skipUnless(shutil.which('openssl'), 'OpenSSL required')
+class PanelDeliveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.temp.name)
+        cls.key = cls.root/'signing.pem'
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'ED25519', '-out', str(cls.key)], check=True, capture_output=True)
+        cls.public = subprocess.check_output(['openssl', 'pkey', '-in', str(cls.key), '-pubout'])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def envelope(self, metadata):
+        path = self.root/'metadata'
+        raw = json.dumps(metadata).encode()
+        path.write_bytes(raw)
+        signature = subprocess.check_output(['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', str(self.key), '-in', str(path)])
+        return {'metadata': base64.b64encode(raw).decode(), 'signature': base64.b64encode(signature).decode()}
+
+    def metadata(self, **changes):
+        return {'version': '9.0.0', 'release_version': 'v9.0.0', 'channel': 'production',
+                'digest': 'sha256:'+hashlib.sha256(b'package').hexdigest(),
+                'commit': 'a'*40, 'tree': 'b'*40, **changes}
+
+    def test_signature_tampering_wrong_channel_and_untrusted_key_are_rejected(self):
+        value = self.metadata()
+        signed = self.envelope(value)
+        with patch.object(updates, 'PUBLIC_KEY', self.public):
+            self.assertEqual(updates.signed_metadata(signed, 'stable'), value)
+            with self.assertRaises(ValueError): updates.signed_metadata(signed, 'test')
+            modified = {**signed, 'metadata': base64.b64encode(json.dumps({**value, 'version': '99.0.0'}).encode()).decode()}
+            with self.assertRaises(subprocess.CalledProcessError): updates.signed_metadata(modified, 'stable')
+        with self.assertRaises(subprocess.CalledProcessError): updates.signed_metadata(signed, 'stable')
+
+    def run_worker(self, root, metadata, signed, data=b'package', enabled=True):
+        with ExitStack() as stack:
+            (root/'updates.json').write_text(json.dumps({'enabled': enabled}))
+            (root/'config.json').write_text('{}')
+            source = {'url': 'https://controller.example/relay-agent/releases', 'host_id': 'c'*32, 'credential': 'd'*64}
+            (root/'update-source.json').write_text(json.dumps(source))
+            stack.enter_context(patch.object(updates, 'ROOT', root))
+            stack.enter_context(patch.object(updates, 'STATE', root))
+            stack.enter_context(patch.object(updates, 'PUBLIC_KEY', self.public))
+            stack.enter_context(patch.object(updates.os, 'geteuid', return_value=0, create=True))
+            stack.enter_context(patch.object(updates.os, 'chown', create=True))
+            stack.enter_context(patch.object(updates, 'open', side_effect=lambda path, *args, **kw:
+                open(root/'lock' if str(path).startswith('/run/lock/') else path, *args, **kw), create=True))
+            stack.enter_context(patch.dict(sys.modules, {'fcntl': SimpleNamespace(flock=lambda *_:None, LOCK_EX=2, LOCK_NB=4)}))
+            network = stack.enter_context(patch.object(updates, 'panel_fetch', side_effect=[json.dumps(signed).encode(), data]))
+            public = stack.enter_context(patch.object(updates, 'fetch', side_effect=AssertionError('Public fallback forbidden')))
+            def unpack(archive, stage, selected):
+                (stage/'manifest.json').write_text(json.dumps({'version': metadata['version'],
+                    'release_version': metadata['release_version'], 'build_commit': metadata['commit'],
+                    'application_tree': metadata['tree']}))
+            stack.enter_context(patch.object(updates, 'unpack', side_effect=unpack))
+            real_run = subprocess.run
+            installs = []
+            def run(command, **kwargs):
+                if command[0] == 'bash':
+                    installs.append(command)
+                    return SimpleNamespace(returncode=0)
+                return real_run(command, **kwargs)
+            stack.enter_context(patch.object(updates.subprocess, 'run', side_effect=run))
+            try: updates.main()
+            except SystemExit: pass
+            return installs, network.call_count, public.call_count
+
+    def test_daily_worker_installs_only_signed_matching_package_and_preserves_settings(self):
+        value = self.metadata()
+        signed = self.envelope(value)
+        for data, accepted in [(b'package', True), (b'tampered', False)]:
+            with tempfile.TemporaryDirectory() as name:
+                root = Path(name)
+                installs, calls, public = self.run_worker(root, value, signed, data)
+                self.assertEqual(len(installs), int(accepted))
+                self.assertEqual(public, 0)
+                self.assertTrue(json.loads((root/'updates.json').read_text())['enabled'])
+                self.assertEqual(json.loads((root/'update-status.json').read_text())['state'], 'updated' if accepted else 'failed')
+        with tempfile.TemporaryDirectory() as name:
+            installs, calls, public = self.run_worker(Path(name), value, signed, enabled=False)
+            self.assertEqual((installs, calls, public), ([], 0, 0))
+
+    def test_invalid_signature_never_reaches_root_installer(self):
+        value = self.metadata()
+        signed = {**self.envelope(value), 'signature': base64.b64encode(b'x'*64).decode()}
+        with tempfile.TemporaryDirectory() as name:
+            installs, calls, public = self.run_worker(Path(name), value, signed)
+            self.assertEqual((installs, calls, public), ([], 1, 0))
+
+    def test_signed_downgrade_and_already_installed_package_do_not_run_installer(self):
+        value = self.metadata(version='0.0.1', release_version='v0.0.1')
+        with tempfile.TemporaryDirectory() as name:
+            installs, calls, public = self.run_worker(Path(name), value, self.envelope(value))
+            self.assertEqual((installs, calls, public), ([], 1, 0))
+        value = self.metadata()
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root/'installed-release.json').write_text(json.dumps(value))
+            installs, calls, public = self.run_worker(root, value, self.envelope(value))
+            self.assertEqual((installs, calls, public), ([], 1, 0))
+            self.assertEqual(json.loads((root/'update-status.json').read_text())['state'], 'current')
+
+    def test_source_configuration_rejects_plaintext_credentials_urls_and_arbitrary_paths(self):
+        valid = {'url':'https://controller.example/relay-agent/releases', 'host_id':'a'*32, 'credential':'b'*64}
+        self.assertEqual(updates.validate_source(valid), valid)
+        for url in ('http://controller.example/relay-agent/releases', 'https://user:pass@controller.example/relay-agent/releases',
+                    valid['url']+'?token=secret', valid['url']+'/other', 'https://controller.example:444/relay-agent/releases'):
+            with self.assertRaises(ValueError): updates.validate_source({**valid, 'url':url})
+        with self.assertRaises(ValueError): updates.validate_source({**valid, 'command':'reboot'})
+        with self.assertRaises(ValueError): updates.PanelRedirect().redirect_request(None, None, None, None, None, None)
+
+    def test_release_order_keeps_channels_and_prevents_downgrades(self):
+        self.assertLess(updates.release_order('v1.6.13-rc.2'), updates.release_order('v1.6.13-rc.10'))
+        self.assertLess(updates.release_order('v1.6.13-rc.10'), updates.release_order('v1.6.13'))
+        self.assertLess(updates.release_order('v1.6.13'), updates.release_order('v1.6.14-rc.1'))
+
+
+if __name__ == '__main__': unittest.main()
