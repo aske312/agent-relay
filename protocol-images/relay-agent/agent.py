@@ -164,7 +164,18 @@ async def connect_request(reader, writer, config):
         raise SecurityError('TCP ingress authentication or destination rejected') from None
 
 
-VERSION = '1.6.10'
+VERSION = '1.6.11'
+
+
+def display_version():
+    try:
+        manifest = json.loads(Path(__file__).with_name('manifest.json').read_text(encoding='utf-8'))
+        value = manifest.get('release_version', VERSION).removeprefix('v')
+        if manifest.get('version') == VERSION and re.fullmatch(re.escape(VERSION)+r'(?:-rc\.[1-9]\d*)?', value):
+            return value
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return VERSION
 CONFIG_DIR = Path('/etc/vps-control-relay-agent')
 STATE_DIR = Path('/var/lib/vps-control-relay-agent')
 API_PORT = 9443
@@ -2182,7 +2193,7 @@ class Agent:
 
 if __name__ == '__main__':
     import sys
-    if '--version' in sys.argv: print(VERSION)
+    if '--version' in sys.argv: print(display_version())
     elif '--prune-diagnostics' in sys.argv:
         DiagnosticLog(STATE_DIR).prune()
         ForensicLog(STATE_DIR).prune()
