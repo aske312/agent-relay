@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "repository": "aske312/relay-service",
+  "editions": {
+    "light": {
+      "name": "Light",
+      "branch": "light",
+      "release_tag": "light-latest",
+      "installer": "scripts/install-panel.sh"
+    },
+    "agent": {
+      "name": "Relay Agent",
+      "branch": "agent",
+      "installer": "scripts/install-agent.sh"
+    },
+    "pro": {
+      "name": "PRO",
+      "branch": "pro",
+      "release_tag": "pro-latest",
+      "installer": "scripts/install-panel.sh"
+    }
+  }
+}
