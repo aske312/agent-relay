@@ -164,7 +164,7 @@ async def connect_request(reader, writer, config):
         raise SecurityError('TCP ingress authentication or destination rejected') from None
 
 
-VERSION = '1.6.11'
+VERSION = '1.6.12'
 
 
 def display_version():

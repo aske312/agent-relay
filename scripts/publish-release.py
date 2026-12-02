@@ -1,10 +1,11 @@
-"""Publish immutable versioned archives, then update legacy channel aliases.
+"""Keep test builds in Actions and publish immutable stable releases.
 
 Retries reconcile existing drafts and reuse canonical archives. They never
 replace an immutable asset or silently retry an uncertain remote mutation.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 from release_metadata import NAMES, validate_release, verify_artifacts
+spec = importlib.util.spec_from_file_location('agent_test_source', ROOT/'protocol-images/relay-agent/update.py')
+updates = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(updates)
 
 
 def digest(path):
@@ -45,6 +49,15 @@ class GitHub:
 
     def upload(self, tag, paths):
         self.command('release', 'upload', tag, *map(str, paths), '--repo', self.repository)
+
+    def download_candidate(self, artifact):
+        with tempfile.TemporaryDirectory(prefix='candidate-archive-') as name:
+            path = Path(name)/'candidate.zip'
+            with path.open('wb') as output:
+                result = subprocess.run(['gh','api',f'repos/{self.repository}/actions/artifacts/{artifact["id"]}/zip'],stdout=output,stderr=subprocess.PIPE)
+            if result.returncode: raise RuntimeError(result.stderr.decode('utf-8',errors='replace'))
+            if path.stat().st_size > 6*1024*1024: raise ValueError('Candidate artifact exceeds size limit')
+            return path.read_bytes()
 
     def download(self, tag, folder):
         self.command('release', 'download', tag, '--repo', self.repository, '--dir', str(folder), '--pattern', 'relay-agent*')
@@ -113,45 +126,27 @@ def versioned_release(github, plan, artifacts, folder):
 
 
 def publish(github, plan, artifacts):
-    verify_artifacts(artifacts, plan)
-    if plan['channel'] == 'production':
-        # A Git tag alone can be left by an interrupted draft publication.
-        # Promotion requires a published candidate with both verified assets.
-        if not plan['candidate_tag']: raise ValueError('Missing published RC for production')
-        candidate = github.request('releases/tags/' + plan['candidate_tag'])
-        candidate_commit = subprocess.check_output(['git', 'rev-parse', plan['candidate_tag'] + '^{commit}'], cwd=ROOT, text=True).strip()
-        candidate_tree = subprocess.check_output(['git', 'rev-parse', plan['candidate_tag'] + '^{tree}'], cwd=ROOT, text=True).strip()
-        if candidate_tree != plan['tree']: raise ValueError('Production differs from the published candidate')
-        validate_release(candidate, plan['candidate_tag'], candidate_commit)
-        if not candidate.get('prerelease'): raise ValueError('Production requires a published RC')
+    verify_artifacts(artifacts,plan)
+    if plan['channel']=='test':
+        # Package artifacts are retained by Actions; no test Release is created.
+        reserve_tag(github,plan['tag'],plan['commit'])
+        return
+    existing=find_release(github,plan['tag'])
+    if not existing or existing.get('draft'):
+        if not plan['candidate_tag']: raise ValueError('Missing verified RC for production')
+        candidate_commit=subprocess.check_output(['git','rev-parse',plan['candidate_tag']+'^{commit}'],cwd=ROOT,text=True).strip()
+        candidate_tree=subprocess.check_output(['git','rev-parse',plan['candidate_tag']+'^{tree}'],cwd=ROOT,text=True).strip()
+        if candidate_tree!=plan['tree']: raise ValueError('Production differs from the verified candidate')
+        artifact=updates.find_test_artifact(github.request,commit=candidate_commit,tag=plan['candidate_tag'])
+        bundle=updates.unpack_test_artifact(github.download_candidate(artifact),artifact)
+        with tempfile.TemporaryDirectory(prefix='verified-candidate-') as name:
+            folder=Path(name)
+            (folder/NAMES[0]).write_bytes(bundle['_archive'])
+            (folder/NAMES[1]).write_bytes(bundle['_metadata'])
+            candidate_plan={**plan,'channel':'test','commit':candidate_commit,'release_version':plan['candidate_tag'].removeprefix('agent-')}
+            verify_artifacts(folder,candidate_plan)
     with tempfile.TemporaryDirectory(prefix='canonical-release-') as name:
-        folder = Path(name)
-        canonical = versioned_release(github, plan, artifacts, folder)
-        alias = 'agent-test-latest' if plan['channel'] == 'test' else 'agent-latest'
-        current = find_release(github, alias)
-        expected = {a['name']: a['digest'] for a in canonical['assets']}
-        if current and current.get('target_commitish') == plan['commit'] and not current.get('draft') and current.get('prerelease') == (plan['channel'] == 'test') and {
-                a['name']: a.get('digest') for a in current.get('assets', [])} == expected:
-            reserve_tag(github, alias, plan['commit'])
-            validate_release(current, alias, plan['commit'])
-            return
-        if current: github.request('releases/' + str(current['id']), 'DELETE')
-        if github.request('git/ref/tags/' + alias, missing=True):
-            github.request('git/refs/tags/' + alias, 'DELETE')
-        reserve_tag(github, alias, plan['commit'])
-        rolling = github.request('releases', 'POST', {'tag_name': alias, 'target_commitish': plan['commit'],
-            'name': 'Relay Agent ' + plan['release_version'] + (' (test-agent)' if plan['channel'] == 'test' else ''),
-            'body': f"Canonical release: {plan['tag']}. Application version: {plan['version']}.",
-            'draft': True, 'prerelease': plan['channel'] == 'test', 'make_latest': 'false'})
-        github.upload(alias, [folder / name for name in NAMES])
-        prepared = github.request('releases/' + str(rolling['id']))
-        if len(prepared.get('assets', [])) != len(NAMES) or any(a.get('state') != 'uploaded' for a in prepared['assets']) or {
-                a['name']: a.get('digest') for a in prepared['assets']} != expected:
-            raise ValueError('Prepared channel alias differs from the canonical release')
-        rolling = github.request('releases/' + str(rolling['id']), 'PATCH', {'draft': False, 'make_latest': 'false'})
-        validate_release(rolling, alias, plan['commit'])
-        if {a['name']: a['digest'] for a in rolling['assets']} != expected:
-            raise ValueError('Channel alias differs from the canonical release')
+        versioned_release(github,plan,artifacts,Path(name))
 
 
 if __name__ == '__main__':
@@ -161,4 +156,4 @@ if __name__ == '__main__':
     args = parser.parse_args()
     plan = {key: os.environ['PLAN_' + key.upper()] for key in ('version', 'release_version', 'channel', 'commit', 'tree', 'candidate_tag', 'tag')}
     publish(GitHub(args.repository), plan, args.artifacts)
-    print('Immutable release and channel alias verified: ' + plan['release_version'])
+    print(('Verified Actions candidate: ' if plan['channel']=='test' else 'Published stable release: ')+plan['release_version'])

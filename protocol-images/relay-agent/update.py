@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Daily installation of CI-published Agent releases; never execute branch HEAD."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,13 +13,14 @@ import time
 import stat
 import urllib.request
 import urllib.parse
+import zipfile
 from datetime import datetime, timezone
 
 ROOT = Path('/etc/vps-control-relay-agent')
 STATE = Path('/var/lib/vps-control-relay-agent')
 REPOSITORY = 'aske312/agent-relay'
 API_PREFIX = 'https://api.github.com/repos/' + REPOSITORY + '/'
-RELEASE = API_PREFIX + 'releases/tags/agent-latest'
+RELEASE = API_PREFIX + 'releases/latest'
 ASSET_PREFIX = 'https://github.com/' + REPOSITORY + '/releases/download/agent-latest/'
 FILES = {'agent.py', 'addresses.py', 'credentials.py', 'manifest.json', 'install.sh', 'uninstall.sh', 'update.py'}
 
@@ -73,9 +75,11 @@ def fetch(url, limit):
 
 
 def release_asset(release, selected='stable'):
-    tag = 'agent-test-latest' if selected == 'test' else 'agent-latest'
+    tag = release.get('tag_name', '')
+    legacy = 'agent-test-latest' if selected == 'test' else 'agent-latest'
+    versioned = r'agent-v\d+\.\d+\.\d+' + (r'-rc\.[1-9]\d*' if selected == 'test' else '')
     prefix = ASSET_PREFIX.replace('agent-latest/', tag+'/')
-    if release.get('draft') or release.get('tag_name') != tag:
+    if release.get('draft') or (tag != legacy and not re.fullmatch(versioned, tag)) or (selected == 'stable' and release.get('prerelease')):
         raise ValueError('Invalid release')
     assets = [item for item in release.get('assets', []) if item.get('name') == 'relay-agent.tar.gz']
     if len(assets) != 1:
@@ -86,6 +90,77 @@ def release_asset(release, selected='stable'):
     if not re.fullmatch(re.escape(API_PREFIX) + r'releases/assets/[1-9]\d*', asset.get('url', '')):
         raise ValueError('Missing repository asset API URL')
     return asset
+
+
+def find_test_artifact(fetch_json, commit=None, tag=None):
+    query = 'actions/workflows/agent.yml/runs?branch=test-agent&event=push&status=success&per_page=100'
+    if commit:
+        if not re.fullmatch(r'[0-9a-f]{40}', commit): raise ValueError('Invalid candidate commit')
+    for run in fetch_json(query).get('workflow_runs', []):
+        if (run.get('status') != 'completed' or run.get('conclusion') != 'success'
+                or run.get('event') != 'push' or run.get('head_branch') != 'test-agent'
+                or not re.fullmatch(r'[0-9a-f]{40}', run.get('head_sha', ''))):
+            continue
+        if (run.get('head_repository') or {}).get('full_name', REPOSITORY) != REPOSITORY: continue
+        if type(run.get('id')) is not int or run['id'] <= 0: continue
+        records = fetch_json('actions/runs/'+str(run['id'])+'/artifacts?per_page=100').get('artifacts', [])
+        candidates = []
+        for artifact in records:
+            match = re.fullmatch(r'(agent-v\d+\.\d+\.\d+-rc\.[1-9]\d*)-attempt\.([1-9]\d*)', artifact.get('name', ''))
+            if not match or (tag and match[1] != tag) or artifact.get('expired') is not False: continue
+            if (type(artifact.get('id')) is not int or artifact['id'] <= 0
+                    or type(artifact.get('size_in_bytes')) is not int or not 0 < artifact['size_in_bytes'] <= 6*1024*1024
+                    or not re.fullmatch(r'sha256:[0-9a-f]{64}', artifact.get('digest', ''))
+                    or not re.fullmatch(re.escape(API_PREFIX)+r'actions/artifacts/[1-9]\d*/zip', artifact.get('archive_download_url', ''))):
+                raise ValueError('Invalid test artifact')
+            if artifact['archive_download_url'] != API_PREFIX+'actions/artifacts/'+str(artifact['id'])+'/zip':
+                raise ValueError('Artifact download identity differs')
+            candidates.append((int(match[2]), {**artifact, 'candidate_tag':match[1], 'candidate_commit':run['head_sha']}))
+        if candidates:
+            chosen = max(candidates,key=lambda row:row[0])[1]
+            reference = fetch_json('git/ref/tags/'+chosen['candidate_tag'])['object']
+            canonical = reference.get('sha','')
+            if reference.get('type') != 'commit' or not re.fullmatch(r'[0-9a-f]{40}',canonical) or (commit and canonical != commit):
+                raise ValueError('Test artifact does not match its verified tag')
+            chosen['candidate_commit'] = canonical
+            if canonical != run['head_sha']:
+                original_tree = fetch_json('git/commits/'+canonical)['tree']['sha']
+                tested_tree = fetch_json('git/commits/'+run['head_sha'])['tree']['sha']
+                if original_tree != tested_tree: raise ValueError('Workflow and candidate code differ')
+                chosen['candidate_tree'] = tested_tree
+            return chosen
+    raise ValueError('No verified test build is available')
+
+
+def unpack_test_artifact(data, artifact):
+    if len(data) > 6*1024*1024 or 'sha256:'+hashlib.sha256(data).hexdigest() != artifact['digest']:
+        raise ValueError('Test artifact checksum mismatch')
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries = archive.infolist()
+        if len(entries) != 2 or {entry.filename for entry in entries} != {'relay-agent.tar.gz','relay-agent-version.json'}:
+            raise ValueError('Unexpected test artifact members')
+        for entry in entries:
+            limit = 5*1024*1024 if entry.filename.endswith('.tar.gz') else 8192
+            if (entry.is_dir() or not 0 < entry.file_size <= limit
+                    or stat.S_IFMT(entry.external_attr >> 16) not in (0,stat.S_IFREG)):
+                raise ValueError('Unsafe test artifact member')
+        body = archive.read('relay-agent.tar.gz')
+        metadata_body = archive.read('relay-agent-version.json')
+    metadata = json.loads(metadata_body)
+    if (metadata.get('channel') != 'test' or metadata.get('commit') != artifact['candidate_commit']
+            or metadata.get('release_version') != artifact['candidate_tag'].removeprefix('agent-')
+            or not re.fullmatch(r'\d+\.\d+\.\d+', metadata.get('version',''))
+            or not re.fullmatch(r'[0-9a-f]{40}', metadata.get('tree',''))
+            or ('candidate_tree' in artifact and metadata.get('tree') != artifact['candidate_tree'])
+            or not metadata['release_version'].startswith('v'+metadata['version']+'-rc.')
+            or metadata.get('digest') != 'sha256:'+hashlib.sha256(body).hexdigest()):
+        raise ValueError('Test artifact identity mismatch')
+    return {'digest':metadata['digest'], '_archive':body, '_metadata':metadata_body}
+
+
+def test_release():
+    artifact = find_test_artifact(lambda path:json.loads(fetch(API_PREFIX+path,1024*1024)))
+    return unpack_test_artifact(fetch(artifact['archive_download_url'],6*1024*1024),artifact)
 
 
 def unpack(archive, destination, selected='stable'):
@@ -178,8 +253,7 @@ def main():
                 publish_status({'state': 'disabled'})
                 return
             selected = channel()
-            url = RELEASE.replace('/agent-latest', '/agent-test-latest') if selected == 'test' else RELEASE
-            asset = release_asset(json.loads(fetch(url, 1024 * 1024)), selected)
+            asset = test_release() if selected == 'test' else release_asset(json.loads(fetch(RELEASE, 1024 * 1024)))
             if request and request['digest'] != asset['digest']: raise ValueError('Published release changed')
             installed = ROOT / 'installed-release.json'
             previous = json.loads(installed.read_text()) if installed.exists() else {}
@@ -187,7 +261,7 @@ def main():
                 if request: raise ValueError('Installed package version is inconsistent')
                 publish_status({'state': 'current', 'version': previous.get('version', '')})
                 return
-            data = fetch(asset['url'], 5 * 1024 * 1024)
+            data = asset['_archive'] if selected == 'test' else fetch(asset['url'], 5 * 1024 * 1024)
             if 'sha256:' + hashlib.sha256(data).hexdigest() != asset['digest']:
                 raise ValueError('Release checksum mismatch')
             with tempfile.TemporaryDirectory(prefix='vps-relay-update-') as folder:
