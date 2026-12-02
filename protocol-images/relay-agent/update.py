@@ -159,7 +159,7 @@ def unpack_test_artifact(data, artifact):
 
 
 def test_release():
-    artifact = find_test_artifact(lambda path:json.loads(fetch(API_PREFIX+path,1024*1024)))
+    artifact = find_test_artifact(lambda path:json.loads(fetch(API_PREFIX+path,8*1024*1024)))
     return unpack_test_artifact(fetch(artifact['archive_download_url'],6*1024*1024),artifact)
 
 
