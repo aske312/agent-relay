@@ -602,7 +602,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cached_stream_errors_are_terminal_in_both_directions_and_free_resources(self):
         for side in (0, 2):  # client reader and upstream reader
-            for error_type in (TimeoutError, ConnectionResetError, BrokenPipeError):
+            for error_type in (TimeoutError, asyncio.TimeoutError, ConnectionResetError, BrokenPipeError):
                 with self.subTest(side=side, error=error_type.__name__):
                     async def echo(reader, writer):
                         try:
@@ -634,12 +634,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                         source.set_exception(failure)
                         await asyncio.wait_for(closed.wait(),2)
                         self.assertLessEqual(len(rereads),1)
-                        kind = 'tcp_transfer_timeout' if isinstance(failure,TimeoutError) else 'tcp_transfer_error'
+                        kind = 'tcp_transfer_timeout' if isinstance(failure,(TimeoutError, asyncio.TimeoutError)) else 'tcp_transfer_error'
                         self.assertEqual(route.error_counts,{kind:1})
                         self.assertEqual(route.idle_closes,0)
                         self.assertEqual(len(observations),1)
                         prefix='client' if side==0 else 'upstream'
-                        self.assertEqual(observations[0][prefix+'_read_error_code'],1 if isinstance(failure,TimeoutError) else 2)
+                        self.assertEqual(observations[0][prefix+'_read_error_code'],1 if isinstance(failure,(TimeoutError, asyncio.TimeoutError)) else 2)
                         self.assertLess(observations[0][prefix+'_read_error_traceback_frames'],64)
                         self.assertFalse(route.slots); self.assertFalse(route.tasks); self.assertFalse(route.writers)
                         self.assertEqual((route.session_budget.used,route.session_budget.memory_used),(0,0))

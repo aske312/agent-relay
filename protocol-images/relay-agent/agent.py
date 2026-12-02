@@ -842,7 +842,7 @@ class SessionSlot:
                     error_method = getattr(stream, 'exception', None)
                     if callable(error_method):
                         error = error_method()
-                        result[name+'_read_error_code'] = (0 if error is None else 1 if isinstance(error,TimeoutError)
+                        result[name+'_read_error_code'] = (0 if error is None else 1 if isinstance(error,(TimeoutError, asyncio.TimeoutError))
                             else 2 if isinstance(error,ConnectionError) else 3 if isinstance(error,OSError) else 4)
                         trace = error.__traceback__ if error is not None else None
                         depth = 0
@@ -1202,7 +1202,7 @@ class RelayRoute(asyncio.DatagramProtocol):
                     await connect_request(reader, writer, self.config)
                     slot.authenticated()
                     slot.phase = 'connecting'
-                except (SecurityError, OSError, asyncio.TimeoutError, ConnectionError):
+                except (SecurityError, OSError, TimeoutError, asyncio.TimeoutError, ConnectionError):
                     self.authentication_rejections += 1
                     return
             if time.monotonic() < self.connect_retry_at:
@@ -1216,7 +1216,7 @@ class RelayRoute(asyncio.DatagramProtocol):
             if self.config.get('auth'):
                 writer.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
                 try: await asyncio.wait_for(writer.drain(), self.limits.get('tcp_drain_seconds', 30))
-                except asyncio.TimeoutError: raise WriteTimeout() from None
+                except (TimeoutError, asyncio.TimeoutError): raise WriteTimeout() from None
             last_activity = time.monotonic()
 
             async def pump(source, destination, direction):
@@ -1225,7 +1225,7 @@ class RelayRoute(asyncio.DatagramProtocol):
                     remaining = max(0.001, self.limits.get('tcp_idle_seconds', TCP_IDLE_TIMEOUT) - (time.monotonic() - last_activity))
                     try:
                         data = await asyncio.wait_for(source.read(65536), remaining)
-                    except asyncio.TimeoutError:
+                    except (TimeoutError, asyncio.TimeoutError):
                         # A transport may cache TimeoutError (e.g. TLS shutdown).
                         # It is terminal, unlike our wait_for inactivity deadline.
                         # Retrying would re-raise the same exception and retain an
@@ -1245,7 +1245,7 @@ class RelayRoute(asyncio.DatagramProtocol):
                     destination.write(data)
                     try:
                         await asyncio.wait_for(destination.drain(), self.limits.get('tcp_drain_seconds', 30))
-                    except asyncio.TimeoutError:
+                    except (TimeoutError, asyncio.TimeoutError):
                         raise WriteTimeout() from None
                     if direction == 'sent':
                         slot.sent += len(data)
@@ -1266,8 +1266,8 @@ class RelayRoute(asyncio.DatagramProtocol):
             self.idle_closes += 1
         except WriteTimeout:
             self.failure('tcp_write_timeout')
-        except (OSError, asyncio.TimeoutError) as exc:
-            self.failure(phase + ('_timeout' if isinstance(exc, asyncio.TimeoutError) else '_error'))
+        except (OSError, TimeoutError, asyncio.TimeoutError) as exc:
+            self.failure(phase + ('_timeout' if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else '_error'))
         finally:
             for item in pumps: item.cancel()
             if pumps: await asyncio.gather(*pumps, return_exceptions=True)
@@ -1291,10 +1291,10 @@ class RelayRoute(asyncio.DatagramProtocol):
                                                     max(.001, (deadline-loop.time()) / (2-attempt)))
                     self.connect_failures = self.connect_retry_at = 0
                     return result
-                except (OSError, asyncio.TimeoutError):
+                except (OSError, TimeoutError, asyncio.TimeoutError):
                     if attempt or loop.time() >= deadline: raise
                     await asyncio.sleep(min(.1, max(0, (deadline-loop.time()) / 10)))
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, TimeoutError, asyncio.TimeoutError):
             self.connect_failures = min(10, self.connect_failures + 1)
             if self.connect_failures >= 3:
                 self.connect_retry_at = time.monotonic() + min(30, 2 ** (self.connect_failures-3))
@@ -1691,7 +1691,7 @@ class PrivateTransport:
             if process is not None and process.returncode is None:
                 process.terminate()
                 try: await asyncio.wait_for(process.wait(), 5)
-                except asyncio.TimeoutError: process.kill();await process.wait()
+                except (TimeoutError, asyncio.TimeoutError): process.kill();await process.wait()
 
     def start(self, identity):
         if not self.agent.enabled: return
@@ -2131,7 +2131,7 @@ class Agent:
                     output = json.dumps(payload).encode()
                     writer.write(f'HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {len(output)}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n'.encode() + output)
                     await asyncio.wait_for(writer.drain(), 5)
-            except (OSError, asyncio.TimeoutError): pass
+            except (OSError, TimeoutError, asyncio.TimeoutError): pass
             writer.close()
             self.http_connections -= 1
 
