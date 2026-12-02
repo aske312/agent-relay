@@ -25,6 +25,108 @@ ASSET_PREFIX = 'https://github.com/' + REPOSITORY + '/releases/download/agent-la
 FILES = {'agent.py', 'addresses.py', 'credentials.py', 'manifest.json', 'install.sh', 'uninstall.sh', 'update.py'}
 
 
+PUBLIC_KEY = b'''-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAlR/19SHEhS8oCLvdw8lc6NAKt5rRCwALLbOR5RixSBI=
+-----END PUBLIC KEY-----
+'''
+
+
+def signed_metadata(envelope, selected):
+    import base64
+    if not isinstance(envelope, dict) or set(envelope) != {'metadata', 'signature'}:
+        raise ValueError('Invalid signed release')
+    raw = base64.b64decode(envelope['metadata'], validate=True)
+    signature = base64.b64decode(envelope['signature'], validate=True)
+    if not 0 < len(raw) <= 4096 or len(signature) != 64:
+        raise ValueError('Invalid release signature')
+    with tempfile.TemporaryDirectory(prefix='relay-signature-') as name:
+        directory = Path(name)
+        for filename, data in [('key.pem', PUBLIC_KEY), ('metadata', raw), ('signature', signature)]:
+            (directory/filename).write_bytes(data)
+        subprocess.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-rawin',
+                        '-inkey', str(directory/'key.pem'), '-in', str(directory/'metadata'),
+                        '-sigfile', str(directory/'signature')], check=True, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    value = json.loads(raw)
+    base = value.get('version', '')
+    if not isinstance(base, str) or not re.fullmatch(r'\d{1,6}\.\d{1,6}\.\d{1,6}', base):
+        raise ValueError('Invalid signed version')
+    pattern = re.escape('v'+base)+(r'-rc\.[1-9]\d*' if selected == 'test' else '')
+    if (value.get('channel') != ('test' if selected == 'test' else 'production')
+            or not re.fullmatch(pattern, value.get('release_version', ''))
+            or not re.fullmatch(r'sha256:[0-9a-f]{64}', value.get('digest', ''))):
+        raise ValueError('Signed release channel mismatch')
+    return value
+
+
+def validate_source(value):
+    from urllib.parse import urlsplit
+    if not isinstance(value, dict) or set(value) != {'url', 'host_id', 'credential'}:
+        raise ValueError('Invalid update source')
+    if any(not isinstance(item, str) for item in value.values()):
+        raise ValueError('Invalid update source')
+    url = urlsplit(value['url'])
+    if (len(value['url']) > 1024 or url.scheme != 'https' or not url.hostname
+            or url.username or url.password or url.query or url.fragment
+            or url.path != '/relay-agent/releases' or url.port not in (None, 443)
+            or not re.fullmatch(r'[0-9a-f]{32}', value['host_id'])
+            or not re.fullmatch(r'[0-9a-f]{64}', value['credential'])):
+        raise ValueError('Invalid update source')
+    return dict(value)
+
+
+def panel_source():
+    path = STATE/'update-source.json'
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        return None
+    with os.fdopen(descriptor, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            raise ValueError('Invalid update source file')
+        return validate_source(json.loads(stream.read(4097)))
+
+
+class PanelRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        # A controller credential must never follow a redirect, even on the same host.
+        raise ValueError('Controller update redirects are forbidden')
+
+
+def panel_fetch(source, selected, suffix, limit):
+    if selected not in ('stable', 'test') or not (suffix == 'metadata' or re.fullmatch(r'[0-9a-f]{64}\.tar\.gz', suffix)):
+        raise ValueError('Invalid controller release path')
+    request = urllib.request.Request(source['url']+'/'+selected+'/'+suffix,
+        headers={'Authorization': 'Bearer '+source['credential'], 'X-Relay-ID': source['host_id'],
+                 'User-Agent': 'relay-release-client'})
+    with urllib.request.build_opener(PanelRedirect()).open(request, timeout=45) as response:
+        data = response.read(limit+1)
+    if len(data) > limit:
+        raise ValueError('Controller release exceeds size limit')
+    return data
+
+
+def panel_release(source, selected):
+    envelope = json.loads(panel_fetch(source, selected, 'metadata', 16384))
+    return signed_metadata(envelope, selected)
+
+
+def validate_panel_archive(stage, metadata):
+    manifest = json.loads((stage/'manifest.json').read_text())
+    if any(manifest.get(key) != metadata.get(other) for key, other in
+           [('version', 'version'), ('release_version', 'release_version'),
+            ('build_commit', 'commit'), ('application_tree', 'tree')]):
+        raise ValueError('Signed runtime identity mismatch')
+
+
+def release_order(value):
+    match = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)(?:-rc\.([1-9]\d*))?', value)
+    if not match:
+        raise ValueError('Invalid release version')
+    return (*map(int, match.group(1, 2, 3)), 0 if match[4] else 1, int(match[4] or 0))
+
+
 def channel():
     try: value = json.loads((ROOT/'channel.json').read_text())
     except FileNotFoundError: return 'stable'
@@ -253,7 +355,17 @@ def main():
                 publish_status({'state': 'disabled'})
                 return
             selected = channel()
-            asset = test_release() if selected == 'test' else release_asset(json.loads(fetch(RELEASE, 1024 * 1024)))
+            source = panel_source()
+            if source:
+                asset = panel_release(source, selected)
+                current = json.loads(Path(__file__).with_name('manifest.json').read_text())
+                installed = ROOT/'installed-release.json'
+                receipt = json.loads(installed.read_text()) if installed.exists() else {}
+                previous_version = receipt.get('release_version') or current.get('release_version') or current['version']
+                if release_order(asset['release_version']) < release_order(previous_version):
+                    raise ValueError('Controller update would downgrade the Agent')
+            else:
+                asset = test_release() if selected == 'test' else release_asset(json.loads(fetch(RELEASE, 1024 * 1024)))
             if request and request['digest'] != asset['digest']: raise ValueError('Published release changed')
             installed = ROOT / 'installed-release.json'
             previous = json.loads(installed.read_text()) if installed.exists() else {}
@@ -261,7 +373,7 @@ def main():
                 if request: raise ValueError('Installed package version is inconsistent')
                 publish_status({'state': 'current', 'version': previous.get('version', '')})
                 return
-            data = asset['_archive'] if selected == 'test' else fetch(asset['url'], 5 * 1024 * 1024)
+            data = panel_fetch(source, selected, asset['digest'][7:]+'.tar.gz', 5*1024*1024) if source else (asset['_archive'] if selected == 'test' else fetch(asset['url'], 5 * 1024 * 1024))
             if 'sha256:' + hashlib.sha256(data).hexdigest() != asset['digest']:
                 raise ValueError('Release checksum mismatch')
             with tempfile.TemporaryDirectory(prefix='vps-relay-update-') as folder:
@@ -271,12 +383,13 @@ def main():
                 stage = directory / 'source'
                 stage.mkdir()
                 unpack(archive, stage, selected)
+                if source: validate_panel_archive(stage, asset)
                 version = json.loads((stage / 'manifest.json').read_text())['version']
                 if request and request['version'] != version: raise ValueError('Published version changed')
                 # Existing installer preserves identity/routes and rolls back runtime files on failed health check.
                 subprocess.run(['bash', str(stage / 'install.sh')], check=True, timeout=240,
                                env={**os.environ, 'RELAY_UPDATE_LOCKED': '1'}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                write_metadata('installed-release.json', {'digest': asset['digest'], 'version': version})
+                write_metadata('installed-release.json', {'digest': asset['digest'], 'version': version, **({'release_version': asset['release_version']} if source else {})})
                 publish_status({'state': 'updated', 'version': version})
                 if request: manual_status(request, 'updated')
         except Exception:
