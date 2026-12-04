@@ -58,6 +58,20 @@ def public_route(config):
     return result
 
 
+def route_source(value):
+    try:
+        ip = ipaddress.ip_address(value)
+        if ip.version == 4 and ip.is_global and not ip.is_multicast: return str(ip)
+    except (ValueError, TypeError): pass
+    raise SecurityError('Route source must be one public IPv4 address', 422)
+
+
+def route_permits_peer(config, peer):
+    if 'source_ip' not in config: return True
+    try: return address(peer) == route_source(config['source_ip'])
+    except (ValueError, TypeError, SecurityError): return False
+
+
 def validate_source(value):
     from urllib.parse import urlsplit
     if not isinstance(value, dict) or set(value) != {'url', 'host_id', 'credential'}:
@@ -129,6 +143,9 @@ class ControllerPolicy:
         binding = self.read()
         if binding is None:
             raise SecurityError('Bind the controller before publishing a new route', 409)
+        if 'source_ip' in config:
+            route_source(config['source_ip'])
+            return
         if config.get('auth'):
             if config['transport'] != 'tcp':
                 raise SecurityError('TLS CONNECT ingress requires TCP', 422)
@@ -138,7 +155,7 @@ class ControllerPolicy:
 
     def snapshot(self, routes):
         binding = self.read()
-        unsafe = [r['id'] for r in routes if not r.get('auth') and (binding is None or r['target_ip'] != binding['origin_ip'])]
+        unsafe = [r['id'] for r in routes if not r.get('auth') and not r.get('source_ip') and (binding is None or r['target_ip'] != binding['origin_ip'])]
         return {'state': 'unpaired' if binding is None else 'legacy_exposed' if unsafe else 'ready',
                 'controller_ip': binding['origin_ip'] if binding else None,
                 'unauthenticated_external_routes': unsafe,
@@ -180,7 +197,7 @@ async def connect_request(reader, writer, config):
         raise SecurityError('TCP ingress authentication or destination rejected') from None
 
 
-VERSION = '1.7.1'
+VERSION = '1.7.2'
 
 
 def display_version():
@@ -209,6 +226,7 @@ def route_reference(key, config):
     """Keyed opaque generation ID; never hash low-entropy addresses on their own."""
     generation = [config.get(k) for k in ('id', 'transport', 'listen_port', 'target_ip', 'target_port')]
     generation.append(config.get('auth', {}).get('credential_id'))
+    if 'source_ip' in config: generation.append(config['source_ip'])
     body = b'relay-diagnostic-route-v1\0' + json.dumps(generation, separators=(',', ':')).encode()
     return hmac.new(key, body, hashlib.sha256).hexdigest()[:32]
 
@@ -1014,8 +1032,11 @@ def atomic_json(path, value):
 def validate_route(route_id, body, own_ips=()):
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', route_id):
         raise RelayError('Invalid route id')
-    if not isinstance(body, dict) or set(body) - {'transport', 'listen_port', 'target_ip', 'target_port', 'auth'} or not {'transport', 'listen_port', 'target_ip', 'target_port'} <= set(body):
+    if not isinstance(body, dict) or set(body) - {'transport', 'listen_port', 'target_ip', 'target_port', 'auth', 'source_ip'} or not {'transport', 'listen_port', 'target_ip', 'target_port'} <= set(body):
         raise RelayError('Expected transport, listen_port, target_ip and target_port only')
+    if 'source_ip' in body:
+        try: route_source(body['source_ip'])
+        except SecurityError as exc: raise RelayError(str(exc), exc.status) from None
     if 'auth' in body:
         try: authentication(body['auth'])
         except SecurityError as exc: raise RelayError(str(exc), exc.status) from None
@@ -1208,6 +1229,11 @@ class RelayRoute(asyncio.DatagramProtocol):
         return task
 
     async def tcp_client(self, reader, writer):
+        peer = writer.get_extra_info('peername')
+        if not route_permits_peer(self.config, peer[0] if peer else None):
+            self.failure('source_rejected')
+            writer.close()
+            return
         slot = self.admit()
         if slot is None:
             if not self.closed: self.failure('session_limit')
@@ -1333,6 +1359,9 @@ class RelayRoute(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, client):
         if self.closed: return
+        if not route_permits_peer(self.config, client[0]):
+            self.failure('source_rejected', dropped=True)
+            return
         if client not in self.sessions and (len(self.sessions) + len(self.pending) >= self.limits.get('max_sessions_per_route', MAX_SESSIONS) or self.session_budget.used >= self.session_budget.limit):
             self.expire_idle_sessions()
         session = self.sessions.get(client)
@@ -1972,7 +2001,7 @@ class Agent:
                     'listen_ports': {'min': PORT_MIN, 'max': PORT_MAX}, 'max_routes': MAX_ROUTES,
                     'addresses': read_inventory(self.config_dir, self.settings()),
                     'updates': self.update_status(),
-                    'capabilities': ['udp-measurement-v1', 'manual-update-v1', 'panel-update-source-v1', 'private-transport-v1', 'interval-diagnostics-v1', 'controller-binding-v1', 'authenticated-tcp-v1', 'activation-v1'],
+                    'capabilities': ['udp-measurement-v1', 'manual-update-v1', 'panel-update-source-v1', 'private-transport-v1', 'interval-diagnostics-v1', 'controller-binding-v1', 'authenticated-tcp-v1', 'activation-v1', 'source-restricted-routes-v1'],
                     'security': self.security.snapshot(self.configs()),
                     'limits': dict(self.limits),
                     'address_checks': self.address_checks(),

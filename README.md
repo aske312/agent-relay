@@ -1,6 +1,6 @@
 # Relay Agent
 
-**Версия / Version:** [1.7.1](protocol-images/relay-agent/manifest.json)
+**Версия / Version:** [1.7.2](protocol-images/relay-agent/manifest.json)
 
 ## RU
 
