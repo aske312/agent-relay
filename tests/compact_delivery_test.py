@@ -1,4 +1,5 @@
 import hashlib
+import ast
 import importlib.util
 import json
 from pathlib import Path
@@ -34,6 +35,20 @@ class CompactDeliveryTests(unittest.TestCase):
         builder.build_release(self.repo,self.full,self.plan)
         self.bases=delta.load_bases(ROOT)
         self.original,self.containers=delta.build(self.full,self.compact,self.plan,self.bases)
+
+    def test_invalid_byte_ranges_and_expansion_never_change_staged_or_installed_files(self):
+        base = self.bases[0]
+        for index, operations in enumerate(([(len(base['agent.py']), 1)], [(-1, 10)], [(0, len(base['agent.py']))]*100)):
+            source, library = self.stage(base, 200+index)
+            path = source/'agent.py'
+            fields = {node.targets[0].id: ast.literal_eval(node.value) for node in ast.parse(path.read_text()).body}
+            digest = hashlib.sha256(base['agent.py']).hexdigest()
+            fields['DELTA_BASES'][digest] = operations
+            path.write_text(''.join(key+' = '+repr(value)+'\n' for key,value in fields.items()))
+            before = {name:(source/name).read_bytes() for name in delta.PYTHON_FILES}
+            with self.assertRaises(subprocess.CalledProcessError): delta.reconstruct(source, library)
+            self.assertEqual(before, {name:(source/name).read_bytes() for name in delta.PYTHON_FILES})
+            self.assertTrue(all((library/name).read_bytes() == value for name,value in base.items()))
 
     def stage(self, base, index):
         source,library=self.folder/('stage'+str(index)),self.folder/('lib'+str(index))

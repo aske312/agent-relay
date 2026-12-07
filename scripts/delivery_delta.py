@@ -1,7 +1,6 @@
 """Small signed delivery packages that reconstruct the exact canonical runtime."""
 import ast
 import base64
-import difflib
 import gzip
 import hashlib
 import io
@@ -36,12 +35,17 @@ for name in ('agent.py','addresses.py','credentials.py','update.py'):
  else:
   operations=fields['DELTA_BASES'].get(digest)
   if operations is None:raise ValueError('Installed runtime is not a verified update base')
-  lines=original.splitlines(keepends=True);cursor=0;parts=[]
-  for start,end,encoded in operations:
-   if type(start)is not int or type(end)is not int or not cursor<=start<=end<=len(lines):raise ValueError('Invalid compact range')
-   if not isinstance(encoded,bytes):raise ValueError('Invalid compact replacement')
-   parts.extend(lines[cursor:start]);parts.append(encoded);cursor=end
-  parts.extend(lines[cursor:]);result=b''.join(parts)
+  parts=[];size=0
+  for item in operations:
+   if isinstance(item,bytes):part=item
+   else:
+    start,length=item
+    if type(start)is not int or type(length)is not int or not 0<=start<=start+length<=len(original):raise ValueError('Invalid compact range')
+    part=original[start:start+length]
+   size+=len(part)
+   if size>1024*1024:raise ValueError('Compact expansion exceeds runtime limit')
+   parts.append(part)
+  result=b''.join(parts)
  if len(result)>1024*1024 or hashlib.sha256(result).hexdigest()!=target:raise ValueError('Reconstructed runtime checksum mismatch')
  compile(result,name,'exec');rebuilt[name]=result
 for name,result in rebuilt.items():
@@ -69,17 +73,40 @@ def load_bases(root):
 
 def carrier(name, target, bases, version):
     changes = {}
-    wanted = target.splitlines(keepends=True)
     for base in bases:
         before = base[name]
         digest = hashlib.sha256(before).hexdigest()
         if digest in changes or before == target: continue
-        lines = before.splitlines(keepends=True)
-        changes[digest] = [(first,last,b''.join(wanted[start:end]))
-            for operation,first,last,start,end in difflib.SequenceMatcher(a=lines,b=wanted,autojunk=False).get_opcodes()
-            if operation != 'equal']
+        changes[digest] = byte_ranges(before, target)
     return ("VERSION = "+repr(version)+"\nDELTA_TARGET_SHA256 = "+repr(hashlib.sha256(target).hexdigest())+
             '\nDELTA_BASES = '+repr(changes)+'\n').encode()
+
+
+def byte_ranges(before, target):
+    """Reuse verified base bytes, including moved blocks and unchanged line parts.
+
+    Bounded candidate lists avoid quadratic matching on repetitive sources. No
+    executable patch program or external decoder is delivered to old workers.
+    """
+    index = {}
+    for offset in range(0, len(before) - 24, 8):
+        candidates = index.setdefault(before[offset:offset+24], [])
+        if len(candidates) < 32: candidates.append(offset)
+    result, literal, position = [], bytearray(), 0
+    while position < len(target):
+        longest, selected = 0, 0
+        for offset in index.get(target[position:position+24], []):
+            length, limit = 24, min(len(before)-offset, len(target)-position)
+            while length+64 <= limit and before[offset+length:offset+length+64] == target[position+length:position+length+64]: length += 64
+            while length < limit and before[offset+length] == target[position+length]: length += 1
+            if length > longest: longest, selected = length, offset
+        if longest >= 32:
+            if literal: result.append(bytes(literal)); literal.clear()
+            result.append((selected, longest)); position += longest
+        else:
+            literal.append(target[position]); position += 1
+    if literal: result.append(bytes(literal))
+    return result
 
 
 def reconstruct(source, library):

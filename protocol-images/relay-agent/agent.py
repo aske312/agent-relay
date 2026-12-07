@@ -423,7 +423,7 @@ class DiagnosticLog:
     """Private daily JSONL: two 4 MiB segments/day, at most seven UTC dates."""
     MAX_BYTES = 4 * 1024 * 1024
     PREFIX = 'relay-'
-    EVENTS = {'snapshot', 'memory_growth', 'memory_recovery', 'memory_pressure', 'memory_reclaimed', 'admission_rejected', 'memory_detail'}
+    EVENTS = {'snapshot', 'memory_growth', 'memory_recovery', 'memory_pressure', 'memory_reclaimed', 'admission_rejected', 'memory_detail', 'private_transport_error'}
     REASONS = {'route_sessions', 'shared_sessions', 'live_memory', 'memory_budget', 'udp_memory_budget', 'udp_live_memory'}
     METRICS = {'pid', 'rss_bytes', 'rss_peak_bytes', 'threads', 'fd_count', 'child_count', 'child_rss_bytes',
                'child_rss_peak_bytes', 'host_total_bytes', 'host_available_bytes', 'cgroup_current_bytes',
@@ -462,7 +462,7 @@ class DiagnosticLog:
             except FileNotFoundError: pass
         self.last_cleanup = self.clock()
 
-    def write(self, event, metrics, rejections=None, sessions=None, detail=None):
+    def write(self, event, metrics, rejections=None, sessions=None, detail=None, transport=None):
         if event not in self.EVENTS: return False
         now = self.clock()
         day = datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%d')
@@ -474,6 +474,9 @@ class DiagnosticLog:
             record.update(sessions=private_sessions(sessions), session_sample_limit=16)
         if detail is not None:
             record['detail'] = private_memory_detail(detail)
+        if transport is not None and isinstance(transport, dict) and re.fullmatch(r'[0-9a-f]{32}', str(transport.get('ref', ''))):
+            record['transport'] = {'ref': transport['ref'], 'errors': {key: count for key, count in transport.get('errors', {}).items()
+                if key in PrivateTransport.ERRORS and type(count) is int and 0 < count <= 2**53}}
         data = (json.dumps(record, separators=(',', ':'), allow_nan=False) + '\n').encode()
         if len(data) > self.max_bytes: return False
         try:
@@ -1602,6 +1605,8 @@ def validate_measurement(identity, body, own_ips):
 class PrivateTransport:
     """Opt-in immutable QUIC generations. Never log flows, identities or keys."""
     VERSION = '1.14.4'
+    ERRORS = {'authentication_failed', 'backhaul_timeout', 'network_unreachable', 'destination_refused',
+              'certificate_error', 'remote_cancel', 'runtime_error', 'record_too_large'}
     DIGESTS = {
         'amd64': '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968',
         'arm64': '436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26',
@@ -1611,6 +1616,8 @@ class PrivateTransport:
         self.agent = agent
         self.root = agent.state_dir / 'private-transport'
         self.tasks, self.processes = {}, {}
+        self.observed = {}
+        self.error_log = DiagnosticLog(agent.state_dir)
         self.runtime_lock = asyncio.Lock()
 
     def records(self):
@@ -1629,7 +1636,54 @@ class PrivateTransport:
         status = json.loads((folder/'status.json').read_text()) if (folder/'status.json').exists() else {'state': 'preparing'}
         return {'generation': identity, 'transport': 'hysteria2', 'listen_port': value['listen_port'],
                 'state': status['state'] if self.agent.enabled else 'disabled',
-                'error': status.get('error') if self.agent.enabled else None, 'restarts': status.get('restarts', 0)}
+                'error': status.get('error') if self.agent.enabled else None, 'restarts': status.get('restarts', 0),
+                'diagnostics': {**self.observed.get(identity, {'available': False}), 'ref': self.diagnostic_ref(identity),
+                                'scope': 'process_observation; not lifetime totals or end-to-end availability'}}
+
+    def diagnostic_ref(self, identity):
+        return hmac.new(bytes.fromhex(self.agent.settings()['token_sha256']),
+                        ('private-transport:' + identity).encode(), hashlib.sha256).hexdigest()[:32]
+
+    async def consume_errors(self, identity, stream):
+        # Child output never reaches journald or a public status verbatim.
+        # Bounded chunks also handle a hostile/partial line without readline's
+        # buffer-limit exception killing the drain and blocking the child.
+        state = self.observed.setdefault(identity, {'available': True, 'since': time.time(), 'errors': {}})
+        pending, buffer, dropping, last = {}, b'', False, time.monotonic()
+        def flush():
+            nonlocal last
+            if pending:
+                self.error_log.write('private_transport_error', {},
+                    transport={'ref': self.diagnostic_ref(identity), 'errors': pending})
+                pending.clear()
+            last = time.monotonic()
+        def count(code):
+            state['errors'][code] = min(2**53, state['errors'].get(code, 0) + 1)
+            pending[code] = min(2**53, pending.get(code, 0) + 1)
+            state['last_error_at'] = time.time()
+        try:
+            while True:
+                try: chunk = await asyncio.wait_for(stream.read(4096), 5)
+                except asyncio.TimeoutError:
+                    flush(); continue
+                if not chunk: break
+                for part in chunk.splitlines(keepends=True):
+                    if not dropping: buffer += part
+                    if len(buffer) > 8192:
+                        count('record_too_large'); buffer = b''; dropping = True
+                    if not part.endswith(b'\n'): continue
+                    if not dropping:
+                        message = buffer.decode('utf-8', 'replace').lower()
+                        pairs = [('authentication', 'authentication_failed'), ('timeout', 'backhaul_timeout'),
+                                 ('network is unreachable', 'network_unreachable'), ('connection refused', 'destination_refused'),
+                                 ('certificate', 'certificate_error'), ('canceled by remote', 'remote_cancel')]
+                        code = next((code for needle, code in pairs if needle in message), None)
+                        if code or 'error' in message: count(code or 'runtime_error')
+                    buffer, dropping = b'', False
+                if time.monotonic() - last >= 5: flush()
+        finally:
+            flush()
+            state['available'] = False
 
     def validate(self, identity, value):
         required = {'schema', 'transport', 'generation', 'relay_ip', 'listen_port', 'ingress_password',
@@ -1707,7 +1761,7 @@ class PrivateTransport:
                     'tls': {'enabled': True, 'server_name': value['origin_ip'], 'certificate_path': str(folder/'origin.crt')}}
         rules = [{'inbound': ['edge'], 'ip_cidr': [row['ip']+'/32'], 'port': [row['port']], 'network': row['network'],
                   'action': 'route', 'outbound': 'backhaul'} for row in value['targets']]
-        return {'log': {'disabled': True}, 'inbounds': [incoming], 'outbounds': [outgoing], 'route': {'rules': rules+[{'action': 'reject', 'method': 'drop'}]}}
+        return {'log': {'level': 'warn', 'disabled': False}, 'inbounds': [incoming], 'outbounds': [outgoing], 'route': {'rules': rules+[{'action': 'reject', 'method': 'drop'}]}}
 
     async def launch(self, identity):
         folder = self.root/identity
@@ -1726,12 +1780,19 @@ class PrivateTransport:
             if await check.wait(): raise RuntimeError('runtime_config_invalid')
             self.processes.pop(identity, None)
             for attempt in range(3):
-                process = await asyncio.create_subprocess_exec(str(binary), 'run', '-c', str(folder/'config.json'), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=environment)
+                process = await asyncio.create_subprocess_exec(str(binary), 'run', '-c', str(folder/'config.json'), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=environment)
                 self.processes[identity] = process
-                await asyncio.sleep(.5)
-                if process.returncode is None:
-                    atomic_json(folder/'status.json', {'state': 'listening', 'restarts': attempt})
-                await process.wait()
+                self.observed.setdefault(identity, {'available': True, 'since': time.time(), 'errors': {}})['available'] = True
+                reader = asyncio.create_task(self.consume_errors(identity, process.stdout))
+                try:
+                    await asyncio.sleep(.5)
+                    if process.returncode is None:
+                        atomic_json(folder/'status.json', {'state': 'listening', 'restarts': attempt})
+                    await process.wait()
+                    await reader
+                finally:
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
                 if identity not in self.tasks: return
                 atomic_json(folder/'status.json', {'state': 'preparing', 'restarts': attempt+1})
                 await asyncio.sleep(2 ** attempt)
@@ -1798,6 +1859,7 @@ class PrivateTransport:
             self.retire(identity)  # Fence delayed PUTs before releasing the listener.
             task = self.tasks.pop(identity, None)
             if task:task.cancel();await asyncio.gather(task, return_exceptions=True)
+            self.observed.pop(identity, None)
             for path in folder.iterdir():
                 if path.is_file():path.unlink()
             folder.rmdir()

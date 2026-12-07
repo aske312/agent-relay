@@ -20,6 +20,50 @@ relay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(relay)
 
 
+class DiagnosticProjectionTests(unittest.TestCase):
+    def test_private_transport_log_whitelists_opaque_ref_and_fixed_error_counts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = relay.DiagnosticLog(folder)
+            self.assertTrue(log.write('private_transport_error', {}, transport={'ref': 'a'*32,
+                'errors': {'backhaul_timeout': 2, 'password=secret': 1, 'runtime_error': True}, 'peer': '8.8.8.8'}))
+            raw = next(log.folder.iterdir()).read_text()
+            self.assertEqual(json.loads(raw)['transport'], {'ref': 'a'*32, 'errors': {'backhaul_timeout': 2}})
+            for value in ('secret', '8.8.8.8', 'peer'): self.assertNotIn(value, raw)
+
+
+class PrivateTransportDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_error_stream_is_drained_bounded_and_attributed_without_raw_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = SimpleNamespace(state_dir=Path(folder), settings=lambda: {'token_sha256': '11'*32})
+            transport = relay.PrivateTransport(agent)
+            stream = asyncio.StreamReader()
+            stream.feed_data(b'ERROR authentication failed peer=8.8.8.8 password=SECRET\n')
+            stream.feed_data(b'ERROR i/o timeout private-endpoint\n')
+            stream.feed_data(b'X'*100000+b'\nERROR certificate SECRET\n')
+            stream.feed_eof()
+            await transport.consume_errors('a'*32, stream)
+            state = transport.observed['a'*32]
+            self.assertFalse(state['available'])
+            self.assertEqual(state['errors'], {'authentication_failed': 1, 'backhaul_timeout': 1, 'record_too_large': 1, 'certificate_error': 1})
+            raw = ''.join(path.read_text() for path in (Path(folder)/'diagnostics').iterdir())
+            self.assertIn(transport.diagnostic_ref('a'*32), raw)
+            self.assertNotEqual(transport.diagnostic_ref('a'*32), transport.diagnostic_ref('b'*32))
+            for value in ('SECRET', '8.8.8.8', 'private-endpoint', 'X'*50): self.assertNotIn(value, raw)
+
+    async def test_cancellation_records_pending_counts_and_marks_coverage_unavailable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = SimpleNamespace(state_dir=Path(folder), settings=lambda: {'token_sha256': '11'*32})
+            transport = relay.PrivateTransport(agent)
+            stream = asyncio.StreamReader()
+            stream.feed_data(b'ERROR timeout\n')
+            task = asyncio.create_task(transport.consume_errors('b'*32, stream))
+            await asyncio.sleep(.02)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.assertFalse(transport.observed['b'*32]['available'])
+            self.assertTrue(list((Path(folder)/'diagnostics').iterdir()))
+
+
 class LogTests(unittest.TestCase):
     def test_opaque_route_reference_is_keyed_generation_specific_and_stable(self):
         config = {'id':'pro-'+'a'*32, 'transport':'tcp', 'listen_port':20001,
