@@ -25,8 +25,10 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Check terminal errors, idle activity and half-close
         run: |
+          sudo sysctl -w net.core.rmem_max="$(python -c 'from pathlib import Path; print(max(1048576,int(Path("/proc/sys/net/core/rmem_max").read_text())))')"
           python tests/relay_agent_test.py AgentTests.test_cached_stream_errors_are_terminal_in_both_directions_and_free_resources AgentTests.test_route_shutdown_cancels_idle_pumps_and_releases_the_shared_budget AgentTests.test_one_way_tcp_stream_outlives_idle_timeout_in_both_directions AgentTests.test_truly_idle_tcp_session_is_still_closed AgentTests.test_real_tcp_roundtrip_supports_half_close_and_counters
           python tests/relay_security_test.py
+          python tests/relay_chain_security_test.py
           python tests/relay_diagnostics_test.py
           python tests/relay_activation_test.py
   unsupported-python:
@@ -42,17 +44,20 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - run: python3 -m pip install -r scripts/requirements-build.txt
       - name: Check installer routing to Agent
         run: |
           bash -n tests/fixtures/installer/install.sh
           sudo env INSTALLER_SOURCE_DIR=tests/fixtures/installer python3 tests/installer_routing_test.py
       - name: Check shell syntax and credentials export
         run: |
+          sudo sysctl -w net.core.rmem_max="$(python3 -c 'from pathlib import Path; print(max(1048576,int(Path("/proc/sys/net/core/rmem_max").read_text())))')"
           bash -n install.sh scripts/install-agent.sh protocol-images/relay-agent/install.sh protocol-images/relay-agent/uninstall.sh
           python3 tests/relay_standalone_test.py
           python3 tests/relay_agent_test.py
           python3 tests/relay_diagnostics_test.py
           python3 tests/relay_security_test.py
+          python3 tests/relay_chain_security_test.py
           python3 tests/relay_activation_test.py
           python3 tests/relay_update_test.py
           python3 tests/panel_delivery_test.py
@@ -114,6 +119,7 @@ jobs:
           PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
           PLAN_TAG: ${{ needs.plan.outputs.tag }}
         run: python3 scripts/build-release.py
+      - run: python3 -m pip install -r scripts/requirements-build.txt
       - name: Verify compact compatibility delivery against canonical runtime
         run: python3 scripts/delivery_delta.py
       - uses: actions/upload-artifact@v4
@@ -138,6 +144,7 @@ jobs:
         with:
           name: ${{ needs.package.outputs.artifact_name }}
           path: outputs
+      - run: python3 -m pip install -r scripts/requirements-build.txt
       - name: Publish stable release or register test artifact
         env:
           GH_TOKEN: ${{ github.token }}

@@ -2,6 +2,7 @@
   "schema": 1,
   "python": ">=3.11",
   "pip_packages": [],
+  "build_requirements": "scripts/requirements-build.txt",
   "system_packages": [
     "python3",
     "openssl",

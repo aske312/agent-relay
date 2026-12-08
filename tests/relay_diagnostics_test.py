@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -18,6 +19,50 @@ sys.path.insert(0, str(ROOT/'protocol-images/relay-agent'))
 spec = importlib.util.spec_from_file_location('relay_diagnostics_runtime', ROOT/'protocol-images/relay-agent/agent.py')
 relay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(relay)
+
+
+class DiagnosticProjectionTests(unittest.TestCase):
+    def test_private_transport_log_whitelists_opaque_ref_and_fixed_error_counts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = relay.DiagnosticLog(folder)
+            self.assertTrue(log.write('private_transport_error', {}, transport={'ref': 'a'*32,
+                'errors': {'backhaul_timeout': 2, 'password=secret': 1, 'runtime_error': True}, 'peer': '8.8.8.8'}))
+            raw = next(log.folder.iterdir()).read_text()
+            self.assertEqual(json.loads(raw)['transport'], {'ref': 'a'*32, 'errors': {'backhaul_timeout': 2}})
+            for value in ('secret', '8.8.8.8', 'peer'): self.assertNotIn(value, raw)
+
+
+class PrivateTransportDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_error_stream_is_drained_bounded_and_attributed_without_raw_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = SimpleNamespace(state_dir=Path(folder), settings=lambda: {'token_sha256': '11'*32})
+            transport = relay.PrivateTransport(agent)
+            stream = asyncio.StreamReader()
+            stream.feed_data(b'ERROR authentication failed peer=8.8.8.8 password=SECRET\n')
+            stream.feed_data(b'ERROR i/o timeout private-endpoint\n')
+            stream.feed_data(b'X'*100000+b'\nERROR certificate SECRET\n')
+            stream.feed_eof()
+            await transport.consume_errors('a'*32, stream)
+            state = transport.observed['a'*32]
+            self.assertFalse(state['available'])
+            self.assertEqual(state['errors'], {'authentication_failed': 1, 'backhaul_timeout': 1, 'record_too_large': 1, 'certificate_error': 1})
+            raw = ''.join(path.read_text() for path in (Path(folder)/'diagnostics').iterdir())
+            self.assertIn(transport.diagnostic_ref('a'*32), raw)
+            self.assertNotEqual(transport.diagnostic_ref('a'*32), transport.diagnostic_ref('b'*32))
+            for value in ('SECRET', '8.8.8.8', 'private-endpoint', 'X'*50): self.assertNotIn(value, raw)
+
+    async def test_cancellation_records_pending_counts_and_marks_coverage_unavailable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = SimpleNamespace(state_dir=Path(folder), settings=lambda: {'token_sha256': '11'*32})
+            transport = relay.PrivateTransport(agent)
+            stream = asyncio.StreamReader()
+            stream.feed_data(b'ERROR timeout\n')
+            task = asyncio.create_task(transport.consume_errors('b'*32, stream))
+            await asyncio.sleep(.02)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.assertFalse(transport.observed['b'*32]['available'])
+            self.assertTrue(list((Path(folder)/'diagnostics').iterdir()))
 
 
 class LogTests(unittest.TestCase):
@@ -159,6 +204,22 @@ class AdmissionTests(unittest.TestCase):
 
 
 class ReportingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_waiting_for_heap_worker_is_not_reported_as_forwarding_loop_lag(self):
+        now=[0.0]
+        with tempfile.TemporaryDirectory() as folder:
+            budget=relay.SessionBudget(10,pressure=relay.MemoryPressure(lambda:None))
+            agent=SimpleNamespace(session_budget=budget,buffer_budget=relay.UDPReceiveBudget(),
+                                  routes={},http_connections=0,private_transport=SimpleNamespace(processes={}))
+            reporter=relay.RelayDiagnostics(folder,clock=lambda:now[0],sample=lambda _: {})
+            async def waiting(_metrics,_routes):
+                now[0]+=5
+                await asyncio.sleep(0)
+            with patch.object(reporter.forensics,'collect',side_effect=waiting):
+                await reporter.tick(agent)
+                now[0]+=1
+                await reporter.tick(agent)
+            self.assertEqual(reporter.metrics['event_loop_lag_ms'],0)
+
     async def test_session_reference_survives_samples_and_close_without_retaining_streams(self):
         route=relay.RelayRoute({'transport':'tcp','id':'private-route'})
         route.diagnostic_ref='a'*32
@@ -219,25 +280,66 @@ class ReportingTests(unittest.IsolatedAsyncioTestCase):
             log=relay.DiagnosticLog(folder,clock=lambda:1764000000+now[0])
             reporter=relay.RelayDiagnostics(folder,clock=lambda:now[0],sample=sample,log=log)
             def rows():return [json.loads(line) for p in log.folder.glob('relay-*.jsonl*') for line in p.read_text().splitlines()]
-            reporter.tick(agent);self.assertEqual([r['event'] for r in rows()],['snapshot'])
+            await reporter.tick(agent);self.assertEqual([r['event'] for r in rows()],['snapshot'])
             for _ in range(1000):budget.reject('live_memory')
-            now[0]=5;rss[0]+=70*1048576;reporter.tick(agent)
+            now[0]=5;rss[0]+=70*1048576;await reporter.tick(agent)
             self.assertEqual(next(r['rejections'] for r in rows() if r['event']=='admission_rejected'),{'live_memory':1000})
             self.assertIn('memory_growth',[r['event'] for r in rows()])
             for second in (6,10,15):
-                now[0]=second;budget.reject('live_memory');reporter.tick(agent)
+                now[0]=second;budget.reject('live_memory');await reporter.tick(agent)
             self.assertEqual(sum(r['event']=='admission_rejected' for r in rows()),1)
-            now[0]=20;reporter.tick(agent)
+            now[0]=20;await reporter.tick(agent)
             self.assertEqual(sum(r['event']=='admission_rejected' for r in rows()),2)
             budget.pressure.reclaims=1;budget.pressure.reclaim_before=0;budget.pressure.reclaim_after=123
-            now[0]=25;rss[0]=10*1048576;reporter.tick(agent)
+            now[0]=25;rss[0]=10*1048576;await reporter.tick(agent)
             self.assertIn('memory_recovery',[r['event'] for r in rows()])
             self.assertEqual(next(r['reclaim_before_bytes'] for r in rows() if r['event']=='memory_reclaimed'),0)
-            now[0]=60;reporter.tick(agent)
+            now[0]=60;await reporter.tick(agent)
             self.assertEqual(sum(r['event']=='snapshot' for r in rows()),2)
 
 
 class ForensicTests(unittest.IsolatedAsyncioTestCase):
+    async def test_udp_forwarding_continues_during_heap_work_and_cancellation_does_not_queue_another_worker(self):
+        started, release = threading.Event(), threading.Event()
+        now=[0.0]
+        profiler=relay.MemoryForensics(clock=lambda:now[0])
+        profiler.start()
+        calls=[]
+        def slow_heap(_previous):
+            calls.append(1);started.set()
+            if not release.wait(5):raise TimeoutError('test worker was not released')
+            return [],{},100
+        class Echo(asyncio.DatagramProtocol):
+            def connection_made(self, transport):self.transport=transport
+            def datagram_received(self, data, address):self.transport.sendto(data,address)
+        loop=asyncio.get_running_loop()
+        upstream,_=await loop.create_datagram_endpoint(Echo,local_addr=('127.0.0.1',0))
+        route=relay.RelayRoute({'transport':'udp','listen_port':0,'target_ip':'127.0.0.1',
+                                'target_port':upstream.get_extra_info('sockname')[1]},listen_host='127.0.0.1')
+        await route.start()
+        client=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);client.setblocking(False)
+        task=None
+        try:
+            with patch.object(profiler,'heap_snapshot',side_effect=slow_heap):
+                metrics={'rss_bytes':40*1048576,'host_available_bytes':512*1048576}
+                task=asyncio.create_task(profiler.collect(metrics,[]))
+                self.assertTrue(await asyncio.to_thread(started.wait,1))
+                await loop.sock_sendto(client,b'forward-while-profiling',route.transport.get_extra_info('sockname'))
+                echoed,_=await asyncio.wait_for(loop.sock_recvfrom(client,1024),1)
+                self.assertEqual(echoed,b'forward-while-profiling')
+                self.assertFalse(task.done())
+                task.cancel();await asyncio.gather(task,return_exceptions=True)
+                now[0]=301
+                detail=await profiler.collect(metrics,[])
+                self.assertEqual(detail['heap_skip_reason'],4)
+                self.assertEqual(len(calls),1)
+        finally:
+            release.set()
+            if task and not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
+            if profiler.heap_job:await asyncio.shield(profiler.heap_job)
+            client.close();await route.close();upstream.close()
+            relay.tracemalloc.stop()
+
     async def test_real_retained_allocation_is_attributed_to_code_without_contents(self):
         profiler=relay.MemoryForensics()
         profiler.start()
@@ -247,7 +349,7 @@ class ForensicTests(unittest.IsolatedAsyncioTestCase):
         retained=namespace['allocate']()
         try:
             metrics={'rss_bytes':40*1048576,'host_available_bytes':512*1048576}
-            detail=profiler.collect(metrics,[])
+            detail=await profiler.collect(metrics,[])
             sites=detail['heap_sites']
             self.assertTrue(any(site['size_bytes']>=len(retained) and {'file':'agent.py','line':2} in site['frames'] for site in sites))
             self.assertGreater(metrics['python_traced_bytes'],len(retained))
@@ -260,15 +362,15 @@ class ForensicTests(unittest.IsolatedAsyncioTestCase):
         profiler.start()
         try:
             with patch.object(relay.tracemalloc,'take_snapshot',side_effect=AssertionError('unsafe snapshot')):
-                detail=profiler.collect({'rss_bytes':100,'host_available_bytes':1024},[])
+                detail=await profiler.collect({'rss_bytes':100,'host_available_bytes':1024},[])
             self.assertEqual(detail['heap_skip_reason'],1)
             now[0]=5
             with patch.object(relay.tracemalloc,'get_tracemalloc_memory',return_value=profiler.TRACE_LIMIT+1):
-                detail=profiler.collect({'rss_bytes':100,'host_available_bytes':512*1048576},[])
+                detail=await profiler.collect({'rss_bytes':100,'host_available_bytes':512*1048576},[])
             self.assertEqual(detail['trace_state'],2)
             self.assertFalse(relay.tracemalloc.is_tracing())
             now[0]=306
-            detail=profiler.collect({'rss_bytes':100,'host_available_bytes':512*1048576},[])
+            detail=await profiler.collect({'rss_bytes':100,'host_available_bytes':512*1048576},[])
             self.assertTrue(relay.tracemalloc.is_tracing())
             self.assertEqual(detail['trace_state'],1)
         finally: relay.tracemalloc.stop()
@@ -284,7 +386,7 @@ class ForensicTests(unittest.IsolatedAsyncioTestCase):
         try:
             await asyncio.sleep(0)
             metrics={'rss_bytes':40*1048576}
-            detail=relay.MemoryForensics().collect(metrics,[route])
+            detail=await relay.MemoryForensics().collect(metrics,[route])
             self.assertGreaterEqual(metrics['loop_scheduled_handles'],500)
             self.assertTrue(any(row['count']>=500 for row in detail['scheduled_callbacks']))
             self.assertTrue(any({'file':'agent.py','line':2} in row['frames'] and
@@ -339,7 +441,7 @@ class ForensicTests(unittest.IsolatedAsyncioTestCase):
             agent=SimpleNamespace(session_budget=budget,buffer_budget=relay.UDPReceiveBudget(1048576),routes={},
                                   http_connections=0,private_transport=SimpleNamespace(processes={}))
             reporter=relay.RelayDiagnostics(folder,sample=lambda _: {'rss_bytes':123})
-            with patch.object(reporter.forensics,'collect',side_effect=MemoryError):reporter.tick(agent)
+            with patch.object(reporter.forensics,'collect',side_effect=MemoryError):await reporter.tick(agent)
             rows=[json.loads(line) for p in reporter.log.folder.glob('relay-*') for line in p.read_text().splitlines()]
             self.assertEqual(rows[0]['event'],'snapshot')
             self.assertEqual(reporter.log.failures,1)

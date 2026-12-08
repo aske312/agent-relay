@@ -58,6 +58,20 @@ def public_route(config):
     return result
 
 
+def route_source(value):
+    try:
+        ip = ipaddress.ip_address(value)
+        if ip.version == 4 and ip.is_global and not ip.is_multicast: return str(ip)
+    except (ValueError, TypeError): pass
+    raise SecurityError('Route source must be one public IPv4 address', 422)
+
+
+def route_permits_peer(config, peer):
+    if 'source_ip' not in config: return True
+    try: return address(peer) == route_source(config['source_ip'])
+    except (ValueError, TypeError, SecurityError): return False
+
+
 def validate_source(value):
     from urllib.parse import urlsplit
     if not isinstance(value, dict) or set(value) != {'url', 'host_id', 'credential'}:
@@ -129,6 +143,9 @@ class ControllerPolicy:
         binding = self.read()
         if binding is None:
             raise SecurityError('Bind the controller before publishing a new route', 409)
+        if 'source_ip' in config:
+            route_source(config['source_ip'])
+            return
         if config.get('auth'):
             if config['transport'] != 'tcp':
                 raise SecurityError('TLS CONNECT ingress requires TCP', 422)
@@ -138,7 +155,7 @@ class ControllerPolicy:
 
     def snapshot(self, routes):
         binding = self.read()
-        unsafe = [r['id'] for r in routes if not r.get('auth') and (binding is None or r['target_ip'] != binding['origin_ip'])]
+        unsafe = [r['id'] for r in routes if not r.get('auth') and not r.get('source_ip') and (binding is None or r['target_ip'] != binding['origin_ip'])]
         return {'state': 'unpaired' if binding is None else 'legacy_exposed' if unsafe else 'ready',
                 'controller_ip': binding['origin_ip'] if binding else None,
                 'unauthenticated_external_routes': unsafe,
@@ -180,7 +197,7 @@ async def connect_request(reader, writer, config):
         raise SecurityError('TCP ingress authentication or destination rejected') from None
 
 
-VERSION = '1.7.1'
+VERSION = '1.7.2'
 
 
 def display_version():
@@ -198,10 +215,8 @@ API_PORT = 9443
 PORT_MIN, PORT_MAX = 20000, 20999
 MAX_ROUTES, MAX_SESSIONS = 64, 4096
 TCP_IDLE_TIMEOUT = 300
-# Linux doubles this allocation. Keep room for concurrent sessions even on
-# hosts whose raised rmem_max would otherwise allow 2 MiB per upstream socket.
-UDP_RECEIVE_BUFFER = 256 * 1024
-UDP_MIN_RECEIVE_BUFFER = 64 * 1024
+# Linux doubles this request. Admission must fund the full burst buffer.
+UDP_RECEIVE_BUFFER = 1024 * 1024
 UDP_SESSION_IDLE_TIMEOUT = 60
 
 
@@ -209,6 +224,7 @@ def route_reference(key, config):
     """Keyed opaque generation ID; never hash low-entropy addresses on their own."""
     generation = [config.get(k) for k in ('id', 'transport', 'listen_port', 'target_ip', 'target_port')]
     generation.append(config.get('auth', {}).get('credential_id'))
+    if 'source_ip' in config: generation.append(config['source_ip'])
     body = b'relay-diagnostic-route-v1\0' + json.dumps(generation, separators=(',', ':')).encode()
     return hmac.new(key, body, hashlib.sha256).hexdigest()[:32]
 
@@ -263,6 +279,7 @@ class MemoryForensics:
         self.previous_overhead = 0
         self.restart_at = 0
         self.trace_state = 0  # 0 unavailable, 1 tracing, 2 overhead cap, 3 low headroom
+        self.heap_job = None
 
     def start(self):
         try:
@@ -270,7 +287,25 @@ class MemoryForensics:
             self.trace_state = 1
         except (RuntimeError, MemoryError): self.trace_state = 0
 
-    def collect(self, metrics, routes):
+    @staticmethod
+    def heap_snapshot(previous_sites):
+        """Group immutable trace metadata outside the forwarding loop."""
+        started = time.monotonic()
+        snapshot = tracemalloc.take_snapshot()
+        stats = snapshot.statistics('traceback')
+        top = heapq.nlargest(16, stats, key=lambda s:s.size)
+        sites, rows = {}, []
+        for item in top:
+            frames = [loc for frame in item.traceback if (loc := code_location(frame.filename, frame.lineno))]
+            if not frames: continue
+            key = tuple((f['file'], f['line']) for f in frames)
+            previous = previous_sites.get(key)
+            rows.append({'frames': frames[-4:], 'size_bytes': item.size, 'blocks': item.count,
+                         'previous_size_bytes': previous, 'size_delta_bytes': item.size-previous if previous is not None else None})
+            sites[key] = item.size
+        return rows, sites, max(0, int((time.monotonic()-started)*1000))
+
+    async def collect(self, metrics, routes):
         now = self.clock()
         available = metrics.get('host_available_bytes')
         low = type(available) is int and available < self.MIN_AVAILABLE
@@ -301,24 +336,18 @@ class MemoryForensics:
         # Never take an allocating snapshot once the host is close to OOM.
         if low: detail['heap_skip_reason'] = 1
         elif not tracemalloc.is_tracing(): detail['heap_skip_reason'] = 2
+        elif self.heap_job is not None and not self.heap_job.done(): detail['heap_skip_reason'] = 4
         elif self.last_heap is None or now-self.last_heap >= (15 if growth else 60):
-            started = self.clock()
-            snapshot = tracemalloc.take_snapshot()
-            stats = snapshot.statistics('traceback')
-            top = heapq.nlargest(16, stats, key=lambda s:s.size)
-            sites = {}
-            for item in top:
-                frames = [loc for frame in item.traceback if (loc := code_location(frame.filename, frame.lineno))]
-                if not frames: continue
-                key = tuple((f['file'], f['line']) for f in frames)
-                previous = self.previous_sites.get(key)
-                detail['heap_sites'].append({'frames': frames[-4:], 'size_bytes': item.size, 'blocks': item.count,
-                    'previous_size_bytes': previous, 'size_delta_bytes': item.size-previous if previous is not None else None})
-                sites[key] = item.size
+            # Keep forwarding alive during expensive heap grouping.
+            job = asyncio.get_running_loop().run_in_executor(None, self.heap_snapshot, dict(self.previous_sites))
+            self.heap_job = job
+            job.add_done_callback(lambda future: future.exception() if not future.cancelled() else None)
+            rows, sites, duration = await asyncio.shield(job)
+            detail['heap_sites'] = rows
             self.previous_sites = sites
             self.last_heap = now
-            detail['heap_duration_ms'] = max(0, int((self.clock()-started)*1000))
-            del top, stats, snapshot
+            detail['heap_duration_ms'] = duration
+            self.heap_job = None
         else: detail['heap_skip_reason'] = 3
         associations = {}
         for route in routes:
@@ -405,7 +434,7 @@ class DiagnosticLog:
     """Private daily JSONL: two 4 MiB segments/day, at most seven UTC dates."""
     MAX_BYTES = 4 * 1024 * 1024
     PREFIX = 'relay-'
-    EVENTS = {'snapshot', 'memory_growth', 'memory_recovery', 'memory_pressure', 'memory_reclaimed', 'admission_rejected', 'memory_detail'}
+    EVENTS = {'snapshot', 'memory_growth', 'memory_recovery', 'memory_pressure', 'memory_reclaimed', 'admission_rejected', 'memory_detail', 'private_transport_error'}
     REASONS = {'route_sessions', 'shared_sessions', 'live_memory', 'memory_budget', 'udp_memory_budget', 'udp_live_memory'}
     METRICS = {'pid', 'rss_bytes', 'rss_peak_bytes', 'threads', 'fd_count', 'child_count', 'child_rss_bytes',
                'child_rss_peak_bytes', 'host_total_bytes', 'host_available_bytes', 'cgroup_current_bytes',
@@ -444,7 +473,7 @@ class DiagnosticLog:
             except FileNotFoundError: pass
         self.last_cleanup = self.clock()
 
-    def write(self, event, metrics, rejections=None, sessions=None, detail=None):
+    def write(self, event, metrics, rejections=None, sessions=None, detail=None, transport=None):
         if event not in self.EVENTS: return False
         now = self.clock()
         day = datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%d')
@@ -456,6 +485,9 @@ class DiagnosticLog:
             record.update(sessions=private_sessions(sessions), session_sample_limit=16)
         if detail is not None:
             record['detail'] = private_memory_detail(detail)
+        if transport is not None and isinstance(transport, dict) and re.fullmatch(r'[0-9a-f]{32}', str(transport.get('ref', ''))):
+            record['transport'] = {'ref': transport['ref'], 'errors': {key: count for key, count in transport.get('errors', {}).items()
+                if key in PrivateTransport.ERRORS and type(count) is int and 0 < count <= 2**53}}
         data = (json.dumps(record, separators=(',', ':'), allow_nan=False) + '\n').encode()
         if len(data) > self.max_bytes: return False
         try:
@@ -561,7 +593,7 @@ class RelayDiagnostics:
     def closed(self, row):
         self.closed_sessions.append(row)
 
-    def tick(self, agent):
+    async def tick(self, agent):
         now = self.clock()
         lag = max(0, int((now-self.expected_tick)*1000)) if self.expected_tick is not None else 0
         self.expected_tick = now+1
@@ -589,8 +621,9 @@ class RelayDiagnostics:
                             event_loop_lag_ms=lag)
         # Keep the existing resource log alive even if heap inspection fails.
         detail = None
-        try: detail = self.forensics.collect(self.metrics, routes)
+        try: detail = await self.forensics.collect(self.metrics, routes)
         except Exception: self.log.failures += 1
+        self.expected_tick = self.clock()+1
         events = []
         if self.snapshot_at is None or now-self.snapshot_at >= 60:
             events.append('snapshot'); self.snapshot_at = now
@@ -932,19 +965,18 @@ class UDPReceiveBudget:
         if sock in self.allocations:
             raise ValueError('UDP socket already reserved')
         remaining = min(self.limit, self.headroom()) - self.used
-        if remaining < 128 * 1024:
-            self.rebalance()
-            remaining = min(self.limit, self.headroom()) - self.used
-        if remaining < 128 * 1024:
+        required = 2 * desired
+        if remaining < required:
             self.record_rejection('udp_memory_budget')
             raise OSError('UDP receive buffer budget exhausted')
-        if not shared:
-            desired = min(desired, self.session_buffer)
-        if self.pressure and not self.pressure.fits(min(2*desired, remaining)):
+        if self.pressure and not self.pressure.fits(required):
             self.record_rejection('udp_live_memory')
             raise OSError('UDP receive buffer live memory reserve exhausted')
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, min(desired, remaining // 2))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, desired)
         actual = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        if actual < desired * (2 if sys.platform.startswith('linux') else 1):
+            self.record_rejection('udp_memory_budget')
+            raise OSError('Kernel UDP receive limit is below the burst buffer requirement')
         if actual > remaining:
             self.record_rejection('udp_memory_budget')
             raise OSError('UDP receive buffer budget exhausted')
@@ -954,22 +986,8 @@ class UDPReceiveBudget:
         return actual
 
     def rebalance(self):
-        # Only shrink upstream sockets, never the listener shared by all clients.
-        # Reserve by the actual kernel allocation, not the requested SO_RCVBUF.
-        # Reclaim capacity within the configured budget without evicting
-        # established flows, including installations with a smaller budget.
-        target = max(UDP_MIN_RECEIVE_BUFFER, self.session_buffer // 2)
-        self.session_buffer = target
-        for sock, (previous, shared) in list(self.allocations.items()):
-            if shared or previous <= target:
-                continue
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, target)
-                actual = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
-            except OSError:
-                continue  # Keep its reservation until connection_lost releases it.
-            self.used += actual - previous
-            self.allocations[sock] = (actual, shared)
+        # Preserve live burst capacity; refuse new allocations instead.
+        return
 
     def allocated(self, sock):
         return self.allocations.get(sock, (0, False))[0]
@@ -1014,8 +1032,11 @@ def atomic_json(path, value):
 def validate_route(route_id, body, own_ips=()):
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', route_id):
         raise RelayError('Invalid route id')
-    if not isinstance(body, dict) or set(body) - {'transport', 'listen_port', 'target_ip', 'target_port', 'auth'} or not {'transport', 'listen_port', 'target_ip', 'target_port'} <= set(body):
+    if not isinstance(body, dict) or set(body) - {'transport', 'listen_port', 'target_ip', 'target_port', 'auth', 'source_ip'} or not {'transport', 'listen_port', 'target_ip', 'target_port'} <= set(body):
         raise RelayError('Expected transport, listen_port, target_ip and target_port only')
+    if 'source_ip' in body:
+        try: route_source(body['source_ip'])
+        except SecurityError as exc: raise RelayError(str(exc), exc.status) from None
     if 'auth' in body:
         try: authentication(body['auth'])
         except SecurityError as exc: raise RelayError(str(exc), exc.status) from None
@@ -1174,7 +1195,7 @@ class RelayRoute(asyncio.DatagramProtocol):
         try:
             if self.config['transport'] == 'udp':
                 self.receive_socket = sock
-                self.buffer_budget.reserve(sock, 256 * 1024, shared=True)
+                self.buffer_budget.reserve(sock, shared=True)
             sock.bind((self.listen_host, self.config['listen_port']))
             sock.setblocking(False)
             if self.config['transport'] == 'tcp':
@@ -1208,6 +1229,11 @@ class RelayRoute(asyncio.DatagramProtocol):
         return task
 
     async def tcp_client(self, reader, writer):
+        peer = writer.get_extra_info('peername')
+        if not route_permits_peer(self.config, peer[0] if peer else None):
+            self.failure('source_rejected')
+            writer.close()
+            return
         slot = self.admit()
         if slot is None:
             if not self.closed: self.failure('session_limit')
@@ -1333,6 +1359,9 @@ class RelayRoute(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, client):
         if self.closed: return
+        if not route_permits_peer(self.config, client[0]):
+            self.failure('source_rejected', dropped=True)
+            return
         if client not in self.sessions and (len(self.sessions) + len(self.pending) >= self.limits.get('max_sessions_per_route', MAX_SESSIONS) or self.session_budget.used >= self.session_budget.limit):
             self.expire_idle_sessions()
         session = self.sessions.get(client)
@@ -1573,6 +1602,8 @@ def validate_measurement(identity, body, own_ips):
 class PrivateTransport:
     """Opt-in immutable QUIC generations. Never log flows, identities or keys."""
     VERSION = '1.14.4'
+    ERRORS = {'authentication_failed', 'backhaul_timeout', 'network_unreachable', 'destination_refused',
+              'certificate_error', 'remote_cancel', 'runtime_error', 'record_too_large'}
     DIGESTS = {
         'amd64': '699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968',
         'arm64': '436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26',
@@ -1582,6 +1613,8 @@ class PrivateTransport:
         self.agent = agent
         self.root = agent.state_dir / 'private-transport'
         self.tasks, self.processes = {}, {}
+        self.observed = {}
+        self.error_log = DiagnosticLog(agent.state_dir)
         self.runtime_lock = asyncio.Lock()
 
     def records(self):
@@ -1600,7 +1633,54 @@ class PrivateTransport:
         status = json.loads((folder/'status.json').read_text()) if (folder/'status.json').exists() else {'state': 'preparing'}
         return {'generation': identity, 'transport': 'hysteria2', 'listen_port': value['listen_port'],
                 'state': status['state'] if self.agent.enabled else 'disabled',
-                'error': status.get('error') if self.agent.enabled else None, 'restarts': status.get('restarts', 0)}
+                'error': status.get('error') if self.agent.enabled else None, 'restarts': status.get('restarts', 0),
+                'diagnostics': {**self.observed.get(identity, {'available': False}), 'ref': self.diagnostic_ref(identity),
+                                'scope': 'process_observation; not lifetime totals or end-to-end availability'}}
+
+    def diagnostic_ref(self, identity):
+        return hmac.new(bytes.fromhex(self.agent.settings()['token_sha256']),
+                        ('private-transport:' + identity).encode(), hashlib.sha256).hexdigest()[:32]
+
+    async def consume_errors(self, identity, stream):
+        # Child output never reaches journald or a public status verbatim.
+        # Bounded chunks also handle a hostile/partial line without readline's
+        # buffer-limit exception killing the drain and blocking the child.
+        state = self.observed.setdefault(identity, {'available': True, 'since': time.time(), 'errors': {}})
+        pending, buffer, dropping, last = {}, b'', False, time.monotonic()
+        def flush():
+            nonlocal last
+            if pending:
+                self.error_log.write('private_transport_error', {},
+                    transport={'ref': self.diagnostic_ref(identity), 'errors': pending})
+                pending.clear()
+            last = time.monotonic()
+        def count(code):
+            state['errors'][code] = min(2**53, state['errors'].get(code, 0) + 1)
+            pending[code] = min(2**53, pending.get(code, 0) + 1)
+            state['last_error_at'] = time.time()
+        try:
+            while True:
+                try: chunk = await asyncio.wait_for(stream.read(4096), 5)
+                except asyncio.TimeoutError:
+                    flush(); continue
+                if not chunk: break
+                for part in chunk.splitlines(keepends=True):
+                    if not dropping: buffer += part
+                    if len(buffer) > 8192:
+                        count('record_too_large'); buffer = b''; dropping = True
+                    if not part.endswith(b'\n'): continue
+                    if not dropping:
+                        message = buffer.decode('utf-8', 'replace').lower()
+                        pairs = [('authentication', 'authentication_failed'), ('timeout', 'backhaul_timeout'),
+                                 ('network is unreachable', 'network_unreachable'), ('connection refused', 'destination_refused'),
+                                 ('certificate', 'certificate_error'), ('canceled by remote', 'remote_cancel')]
+                        code = next((code for needle, code in pairs if needle in message), None)
+                        if code or 'error' in message: count(code or 'runtime_error')
+                    buffer, dropping = b'', False
+                if time.monotonic() - last >= 5: flush()
+        finally:
+            flush()
+            state['available'] = False
 
     def validate(self, identity, value):
         required = {'schema', 'transport', 'generation', 'relay_ip', 'listen_port', 'ingress_password',
@@ -1678,7 +1758,7 @@ class PrivateTransport:
                     'tls': {'enabled': True, 'server_name': value['origin_ip'], 'certificate_path': str(folder/'origin.crt')}}
         rules = [{'inbound': ['edge'], 'ip_cidr': [row['ip']+'/32'], 'port': [row['port']], 'network': row['network'],
                   'action': 'route', 'outbound': 'backhaul'} for row in value['targets']]
-        return {'log': {'disabled': True}, 'inbounds': [incoming], 'outbounds': [outgoing], 'route': {'rules': rules+[{'action': 'reject', 'method': 'drop'}]}}
+        return {'log': {'level': 'warn', 'disabled': False}, 'inbounds': [incoming], 'outbounds': [outgoing], 'route': {'rules': rules+[{'action': 'reject', 'method': 'drop'}]}}
 
     async def launch(self, identity):
         folder = self.root/identity
@@ -1697,12 +1777,19 @@ class PrivateTransport:
             if await check.wait(): raise RuntimeError('runtime_config_invalid')
             self.processes.pop(identity, None)
             for attempt in range(3):
-                process = await asyncio.create_subprocess_exec(str(binary), 'run', '-c', str(folder/'config.json'), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=environment)
+                process = await asyncio.create_subprocess_exec(str(binary), 'run', '-c', str(folder/'config.json'), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=environment)
                 self.processes[identity] = process
-                await asyncio.sleep(.5)
-                if process.returncode is None:
-                    atomic_json(folder/'status.json', {'state': 'listening', 'restarts': attempt})
-                await process.wait()
+                self.observed.setdefault(identity, {'available': True, 'since': time.time(), 'errors': {}})['available'] = True
+                reader = asyncio.create_task(self.consume_errors(identity, process.stdout))
+                try:
+                    await asyncio.sleep(.5)
+                    if process.returncode is None:
+                        atomic_json(folder/'status.json', {'state': 'listening', 'restarts': attempt})
+                    await process.wait()
+                    await reader
+                finally:
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
                 if identity not in self.tasks: return
                 atomic_json(folder/'status.json', {'state': 'preparing', 'restarts': attempt+1})
                 await asyncio.sleep(2 ** attempt)
@@ -1769,6 +1856,7 @@ class PrivateTransport:
             self.retire(identity)  # Fence delayed PUTs before releasing the listener.
             task = self.tasks.pop(identity, None)
             if task:task.cancel();await asyncio.gather(task, return_exceptions=True)
+            self.observed.pop(identity, None)
             for path in folder.iterdir():
                 if path.is_file():path.unlink()
             folder.rmdir()
@@ -1972,7 +2060,7 @@ class Agent:
                     'listen_ports': {'min': PORT_MIN, 'max': PORT_MAX}, 'max_routes': MAX_ROUTES,
                     'addresses': read_inventory(self.config_dir, self.settings()),
                     'updates': self.update_status(),
-                    'capabilities': ['udp-measurement-v1', 'manual-update-v1', 'panel-update-source-v1', 'private-transport-v1', 'interval-diagnostics-v1', 'controller-binding-v1', 'authenticated-tcp-v1', 'activation-v1'],
+                    'capabilities': ['udp-measurement-v1', 'manual-update-v1', 'panel-update-source-v1', 'private-transport-v1', 'interval-diagnostics-v1', 'controller-binding-v1', 'authenticated-tcp-v1', 'activation-v1', 'source-restricted-routes-v1'],
                     'security': self.security.snapshot(self.configs()),
                     'limits': dict(self.limits),
                     'address_checks': self.address_checks(),
@@ -2182,7 +2270,7 @@ class Agent:
         # Recovery must not depend on another client arriving first.
         while True:
             self.session_budget.pressure.available()
-            try: self.diagnostics.tick(self)
+            try: await self.diagnostics.tick(self)
             except Exception:
                 # Diagnostics must never interrupt memory recovery or live traffic.
                 self.diagnostics.log.failures += 1
