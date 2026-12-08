@@ -281,6 +281,7 @@ class MemoryForensics:
         self.previous_overhead = 0
         self.restart_at = 0
         self.trace_state = 0  # 0 unavailable, 1 tracing, 2 overhead cap, 3 low headroom
+        self.heap_job = None
 
     def start(self):
         try:
@@ -288,7 +289,25 @@ class MemoryForensics:
             self.trace_state = 1
         except (RuntimeError, MemoryError): self.trace_state = 0
 
-    def collect(self, metrics, routes):
+    @staticmethod
+    def heap_snapshot(previous_sites):
+        """Group immutable trace metadata outside the forwarding loop."""
+        started = time.monotonic()
+        snapshot = tracemalloc.take_snapshot()
+        stats = snapshot.statistics('traceback')
+        top = heapq.nlargest(16, stats, key=lambda s:s.size)
+        sites, rows = {}, []
+        for item in top:
+            frames = [loc for frame in item.traceback if (loc := code_location(frame.filename, frame.lineno))]
+            if not frames: continue
+            key = tuple((f['file'], f['line']) for f in frames)
+            previous = previous_sites.get(key)
+            rows.append({'frames': frames[-4:], 'size_bytes': item.size, 'blocks': item.count,
+                         'previous_size_bytes': previous, 'size_delta_bytes': item.size-previous if previous is not None else None})
+            sites[key] = item.size
+        return rows, sites, max(0, int((time.monotonic()-started)*1000))
+
+    async def collect(self, metrics, routes):
         now = self.clock()
         available = metrics.get('host_available_bytes')
         low = type(available) is int and available < self.MIN_AVAILABLE
@@ -319,24 +338,18 @@ class MemoryForensics:
         # Never take an allocating snapshot once the host is close to OOM.
         if low: detail['heap_skip_reason'] = 1
         elif not tracemalloc.is_tracing(): detail['heap_skip_reason'] = 2
+        elif self.heap_job is not None and not self.heap_job.done(): detail['heap_skip_reason'] = 4
         elif self.last_heap is None or now-self.last_heap >= (15 if growth else 60):
-            started = self.clock()
-            snapshot = tracemalloc.take_snapshot()
-            stats = snapshot.statistics('traceback')
-            top = heapq.nlargest(16, stats, key=lambda s:s.size)
-            sites = {}
-            for item in top:
-                frames = [loc for frame in item.traceback if (loc := code_location(frame.filename, frame.lineno))]
-                if not frames: continue
-                key = tuple((f['file'], f['line']) for f in frames)
-                previous = self.previous_sites.get(key)
-                detail['heap_sites'].append({'frames': frames[-4:], 'size_bytes': item.size, 'blocks': item.count,
-                    'previous_size_bytes': previous, 'size_delta_bytes': item.size-previous if previous is not None else None})
-                sites[key] = item.size
+            # Keep forwarding alive during expensive heap grouping.
+            job = asyncio.get_running_loop().run_in_executor(None, self.heap_snapshot, dict(self.previous_sites))
+            self.heap_job = job
+            job.add_done_callback(lambda future: future.exception() if not future.cancelled() else None)
+            rows, sites, duration = await asyncio.shield(job)
+            detail['heap_sites'] = rows
             self.previous_sites = sites
             self.last_heap = now
-            detail['heap_duration_ms'] = max(0, int((self.clock()-started)*1000))
-            del top, stats, snapshot
+            detail['heap_duration_ms'] = duration
+            self.heap_job = None
         else: detail['heap_skip_reason'] = 3
         associations = {}
         for route in routes:
@@ -582,7 +595,7 @@ class RelayDiagnostics:
     def closed(self, row):
         self.closed_sessions.append(row)
 
-    def tick(self, agent):
+    async def tick(self, agent):
         now = self.clock()
         lag = max(0, int((now-self.expected_tick)*1000)) if self.expected_tick is not None else 0
         self.expected_tick = now+1
@@ -610,8 +623,9 @@ class RelayDiagnostics:
                             event_loop_lag_ms=lag)
         # Keep the existing resource log alive even if heap inspection fails.
         detail = None
-        try: detail = self.forensics.collect(self.metrics, routes)
+        try: detail = await self.forensics.collect(self.metrics, routes)
         except Exception: self.log.failures += 1
+        self.expected_tick = self.clock()+1
         events = []
         if self.snapshot_at is None or now-self.snapshot_at >= 60:
             events.append('snapshot'); self.snapshot_at = now
@@ -2273,7 +2287,7 @@ class Agent:
         # Recovery must not depend on another client arriving first.
         while True:
             self.session_budget.pressure.available()
-            try: self.diagnostics.tick(self)
+            try: await self.diagnostics.tick(self)
             except Exception:
                 # Diagnostics must never interrupt memory recovery or live traffic.
                 self.diagnostics.log.failures += 1

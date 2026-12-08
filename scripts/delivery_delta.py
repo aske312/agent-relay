@@ -89,7 +89,7 @@ def byte_ranges(before, target):
     executable patch program or external decoder is delivered to old workers.
     """
     index = {}
-    for offset in range(0, len(before) - 24, 8):
+    for offset in range(0, len(before) - 24):
         candidates = index.setdefault(before[offset:offset+24], [])
         if len(candidates) < 32: candidates.append(offset)
     result, literal, position = [], bytearray(), 0
