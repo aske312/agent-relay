@@ -164,11 +164,11 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(budget.used, 0)
 
     def test_kernel_buffer_floor_cannot_overcommit_budget_during_pressure(self):
-        class Socket:
+        class ClampedSocket:
             def setsockopt(self, level, option, size): self.size = 6 * 1024 * 1024
             def getsockopt(self, level, option): return self.size
         budget = relay.UDPReceiveBudget(8 * 1024 * 1024)
-        first, excess = Socket(), Socket()
+        first, excess = ClampedSocket(), ClampedSocket()
         budget.reserve(first)
         with self.assertRaises(OSError): budget.reserve(excess)
         self.assertEqual(budget.used, 6 * 1024 * 1024)
