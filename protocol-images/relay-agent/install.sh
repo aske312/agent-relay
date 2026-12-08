@@ -181,6 +181,14 @@ for name in ('server.crt', 'server.key'):
 PY
 backup="$(mktemp -d)"
 install_complete=0
+runtime_changed=0
+rmem_changed=0
+rmem_config_changed=0
+rmem_temporary=''
+rmem_config=/etc/sysctl.d/90-vps-control-relay-agent.conf
+rmem_previous="$(cat /proc/sys/net/core/rmem_max)"
+[[ ! -L "${rmem_config}" ]] || { echo 'Unsafe Relay sysctl path.' >&2; exit 1; }
+[[ ! -f "${rmem_config}" ]] || cp -p "${rmem_config}" "${backup}/rmem.conf"
 diagnostics_units_changed=0
 diagnostics_timer_enabled=0
 diagnostics_timer_active=0
@@ -193,6 +201,15 @@ if [[ -f /etc/systemd/system/vps-control-relay-diagnostics.timer ]]; then
 fi
 rollback() {
   result=$?
+  [[ -z "${rmem_temporary}" ]] || rm -f -- "${rmem_temporary}"
+  if [[ "${install_complete}" != 1 ]]; then
+    if [[ "${rmem_config_changed}" == 1 ]]; then
+      if [[ -f "${backup}/rmem.conf" ]]; then cp -p "${backup}/rmem.conf" "${rmem_config}"; else rm -f "${rmem_config}"; fi
+    fi
+    if [[ "${rmem_changed}" == 1 && "$(cat /proc/sys/net/core/rmem_max)" == 1048576 ]]; then
+      printf '%s\n' "${rmem_previous}" >/proc/sys/net/core/rmem_max
+    fi
+  fi
   if [[ "${install_complete}" != 1 && "${diagnostics_units_changed}" == 1 ]]; then
     systemctl disable --now vps-control-relay-diagnostics.timer || true
     for name in vps-control-relay-diagnostics.service vps-control-relay-diagnostics.timer; do
@@ -202,7 +219,7 @@ rollback() {
     if [[ "${diagnostics_timer_enabled}" == 1 ]]; then systemctl enable vps-control-relay-diagnostics.timer || true; fi
     if [[ "${diagnostics_timer_active}" == 1 ]]; then systemctl start vps-control-relay-diagnostics.timer || true; fi
   fi
-  if [[ "${install_complete}" != 1 && -f "${backup}/agent.py" ]]; then
+  if [[ "${install_complete}" != 1 && "${runtime_changed}" == 1 && -f "${backup}/agent.py" ]]; then
     for name in agent.py addresses.py credentials.py manifest.json update.py; do
       if [[ -f "${backup}/${name}" ]]; then cp -p "${backup}/${name}" "${LIB}/${name}"; else rm -f "${LIB}/${name}"; fi
     done
@@ -226,6 +243,27 @@ trap rollback EXIT
 for name in agent.py addresses.py credentials.py manifest.json update.py; do
   [[ ! -f "${LIB}/${name}" ]] || cp -p "${LIB}/${name}" "${backup}/${name}"
 done
+if (( rmem_previous < 1048576 )); then
+  if [[ -f "${rmem_config}" ]] && ! grep -qx '# Managed by vps-control-relay-agent' "${rmem_config}"; then
+    echo 'Refusing to overwrite an unowned Relay sysctl file.' >&2; exit 1
+  fi
+  install -d -m 0755 /etc/sysctl.d
+  rmem_config_changed=1
+  rmem_temporary="$(mktemp /etc/sysctl.d/.relay-udp.XXXXXX)"
+  printf '# Managed by vps-control-relay-agent\nnet.core.rmem_max=1048576\n' >"${rmem_temporary}"
+  chmod 0644 "${rmem_temporary}"
+  mv -f "${rmem_temporary}" "${rmem_config}"
+  rmem_changed=1
+  printf '1048576\n' >/proc/sys/net/core/rmem_max
+fi
+python3 - <<'PY_UDP'
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
+    if sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) < 2097152:
+        raise SystemExit('Kernel UDP receive buffer is below 2 MiB; runtime was not replaced.')
+PY_UDP
+runtime_changed=1
 install -m 0755 "${SOURCE}/agent.py" "${LIB}/agent.py"
 install -m 0700 "${SOURCE}/credentials.py" "${LIB}/credentials.py"
 install -m 0644 "${SOURCE}/addresses.py" "${LIB}/addresses.py"

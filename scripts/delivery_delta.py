@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from zopfli.gzip import compress
 
 from release_metadata import FILES, NAMES, sha256, verify_artifacts
 
@@ -126,10 +127,13 @@ def build(folder, output, plan, bases):
     shim = b"\npython3 - \"${SOURCE}\" \"${LIB}\" <<'PY_COMPACT'\n"+RESTORE.encode()+b'\nPY_COMPACT\n'
     compact['install.sh'] = original['install.sh'].replace(marker, shim+marker, 1)
     output.mkdir(parents=True, exist_ok=True)
-    with (output/NAMES[0]).open('wb') as file, gzip.GzipFile(fileobj=file,mode='wb',filename='',mtime=0,compresslevel=9) as zipped, tarfile.open(fileobj=zipped,mode='w') as archive:
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw,mode='w') as archive:
         for name in sorted(FILES):
             entry=tarfile.TarInfo(name);entry.size=len(compact[name]);entry.mode=0o755 if name.endswith('.sh') else 0o644
             archive.addfile(entry,io.BytesIO(compact[name]))
+    # Build-only compressor; the result remains ordinary gzip for old workers.
+    (output/NAMES[0]).write_bytes(compress(raw.getvalue(),numiterations=30))
     if (output/NAMES[0]).stat().st_size > MAX_DELIVERY:
         raise ValueError('Compatibility delivery exceeds the verified 16 KiB network budget: '+str((output/NAMES[0]).stat().st_size))
     metadata=json.loads((folder/NAMES[1]).read_text(encoding='utf-8'))

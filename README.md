@@ -29,6 +29,7 @@ sudo python3 /usr/local/lib/vps-control-relay-agent/credentials.py
 **Проверки.** Зависимости перечислены в [dependencies.json](dependencies.json).
 
 ```bash
+python3 -m pip install -r scripts/requirements-build.txt
 python3 -m unittest discover -s tests -p '*_test.py'
 ```
 
@@ -65,6 +66,7 @@ sudo python3 /usr/local/lib/vps-control-relay-agent/credentials.py
 **Tests.** Dependencies are listed in [dependencies.json](dependencies.json).
 
 ```bash
+python3 -m pip install -r scripts/requirements-build.txt
 python3 -m unittest discover -s tests -p '*_test.py'
 ```
 

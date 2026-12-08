@@ -17,6 +17,26 @@ spec.loader.exec_module(credentials)
 
 
 class StandaloneTests(unittest.TestCase):
+    def test_installer_kernel_probe_matches_runtime_buffer_and_rejects_clamping(self):
+        from unittest.mock import patch
+        import socket
+        import agent
+        source = (ROOT/'protocol-images/relay-agent/install.sh').read_text(encoding='utf-8')
+        probe = source.split("<<'PY_UDP'\n",1)[1].split('\nPY_UDP',1)[0]
+        for actual in (425984, 2*agent.UDP_RECEIVE_BUFFER, 4*agent.UDP_RECEIVE_BUFFER):
+            class Socket:
+                def __enter__(self): return self
+                def __exit__(self, *_): pass
+                def setsockopt(self, level, option, requested):
+                    self.requested = requested
+                def getsockopt(self, *_): return actual
+            sock = Socket()
+            with patch.object(socket,'socket',return_value=sock):
+                if actual < 2*agent.UDP_RECEIVE_BUFFER:
+                    with self.assertRaises(SystemExit): exec(probe,{})
+                else: exec(probe,{})
+            self.assertEqual(sock.requested, agent.UDP_RECEIVE_BUFFER)
+
     def test_running_version_matches_the_published_update_manifest(self):
         image = ROOT / 'protocol-images/relay-agent'
         manifest = json.loads((image / 'manifest.json').read_text())

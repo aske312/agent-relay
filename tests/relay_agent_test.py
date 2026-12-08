@@ -131,63 +131,59 @@ class ValidationTests(unittest.TestCase):
             budget.release(sock)
         self.assertEqual(budget.used, 0)
 
-    def test_384_udp_sessions_share_budget_without_evicting_clients(self):
+    def test_constrained_udp_pool_rejects_new_clients_without_shrinking_live_buffers(self):
         class LinuxSocket:
             def setsockopt(self, level, option, size): self.size = size * 2
             def getsockopt(self, level, option): return self.size
-
-        budget = relay.UDPReceiveBudget(64 * 1024 * 1024)
-        listeners = [LinuxSocket() for _ in range(3)]
-        clients = [LinuxSocket() for _ in range(3 * 128)]
-        for sock in listeners: budget.reserve(sock, shared=True)
-        for sock in clients:
-            budget.reserve(sock)
-            self.assertLessEqual(budget.used, budget.limit)
-            self.assertEqual(budget.used, sum(s.size for s in listeners + clients if s in budget.allocations))
-        self.assertTrue(all(s.size == 512 * 1024 for s in listeners))
-        self.assertTrue(all(s.size >= 128 * 1024 for s in clients))
-        for sock in listeners + clients:
-            budget.release(sock)
-            budget.release(sock)  # Close/failure callbacks may both release.
+        budget = relay.UDPReceiveBudget(16 * 1024 * 1024)
+        sockets = [LinuxSocket() for _ in range(9)]
+        for sock in sockets[:8]: budget.reserve(sock)
+        before = budget.used
+        with self.assertRaises(OSError): budget.reserve(sockets[8])
+        budget.rebalance()
+        self.assertEqual(budget.used, before)
+        self.assertTrue(all(sock.size == 2*1024*1024 for sock in sockets[:8]))
+        self.assertNotIn(sockets[8], budget.allocations)
+        budget.release(sockets[0]);budget.reserve(sockets[8])
+        for sock in sockets: budget.release(sock);budget.release(sock)
         self.assertEqual(budget.used, 0)
         self.assertEqual(budget.allocations, {})
-        self.assertEqual(budget.session_buffer, relay.UDP_RECEIVE_BUFFER)
 
-    def test_half_gib_default_keeps_large_buffers_until_capacity_pressure(self):
+    def test_half_gib_default_funds_full_buffers_until_admission_limit(self):
         class LinuxSocket:
             def setsockopt(self, level, option, size): self.size = size * 2
             def getsockopt(self, level, option): return self.size
-
         budget = relay.UDPReceiveBudget()
-        self.assertEqual(budget.limit, 512 * 1024 * 1024)
-        self.assertEqual(budget.used, 0)  # A cap, not a preallocation.
-        listeners = [LinuxSocket() for _ in range(16)]
-        for sock in listeners: budget.reserve(sock, shared=True)
-        clients = []
-        for index in range(16 * 128):
-            sock = LinuxSocket(); budget.reserve(sock); clients.append(sock)
-            self.assertLessEqual(budget.used, budget.limit)
-            if index == 383:
-                self.assertTrue(all(s.size == 512 * 1024 for s in clients))
-        self.assertTrue(all(s.size == 512 * 1024 for s in listeners))
-        self.assertTrue(all(s.size >= 128 * 1024 for s in clients))
-        for sock in listeners + clients: budget.release(sock)
+        self.assertEqual(budget.used, 0)
+        sockets = [LinuxSocket() for _ in range(257)]
+        for sock in sockets[:256]: budget.reserve(sock)
+        with self.assertRaises(OSError): budget.reserve(sockets[256])
+        self.assertEqual(budget.used, budget.limit)
+        self.assertTrue(all(sock.size == 2*1024*1024 for sock in sockets[:256]))
+        for sock in sockets: budget.release(sock)
         self.assertEqual(budget.used, 0)
 
     def test_kernel_buffer_floor_cannot_overcommit_budget_during_pressure(self):
-        class ClampedSocket:
-            def setsockopt(self, level, option, size): self.size = max(256 * 1024, size * 2)
+        class Socket:
+            def setsockopt(self, level, option, size): self.size = 6 * 1024 * 1024
             def getsockopt(self, level, option): return self.size
-
-        budget = relay.UDPReceiveBudget(512 * 1024)
-        first, second, excess = [ClampedSocket() for _ in range(3)]
+        budget = relay.UDPReceiveBudget(8 * 1024 * 1024)
+        first, excess = Socket(), Socket()
         budget.reserve(first)
-        budget.reserve(second)
         with self.assertRaises(OSError): budget.reserve(excess)
-        self.assertEqual(budget.used, budget.limit)
+        self.assertEqual(budget.used, 6 * 1024 * 1024)
         self.assertEqual(budget.allocated(excess), 0)
-        for sock in (first, second): budget.release(sock)
+        budget.release(first)
         self.assertEqual(budget.used, 0)
+
+    def test_kernel_clamp_is_rejected_without_claiming_full_buffer_or_charging_it(self):
+        class Clamped:
+            def setsockopt(self, level, option, size): pass
+            def getsockopt(self, level, option): return 425984
+        budget=relay.UDPReceiveBudget();sock=Clamped()
+        with self.assertRaises(OSError):budget.reserve(sock)
+        self.assertEqual(budget.used,0)
+        self.assertEqual(budget.allocations,{})
 
     def test_only_dns_confirmed_domains_are_eligible(self):
         inventory = {'ipv4': ['8.8.8.8'], 'ipv6': [], 'domains': ['valid.example', 'mixed.example', 'empty.example', 'cdn.example'], 'cdn_domains': ['cdn.example']}
@@ -427,7 +423,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         origin, _ = await loop.create_datagram_endpoint(Echo, local_addr=('127.0.0.1',0))
         pool = relay.SessionBudget(302)
-        budget = relay.UDPReceiveBudget(64*1024*1024)
+        budget = relay.UDPReceiveBudget(640*1024*1024)
         routes = [relay.RelayRoute({**self.body, 'id':str(n), 'transport':'udp', 'listen_port':0,
                   'target_ip':'127.0.0.1','target_port':origin.get_extra_info('sockname')[1]},
                   '127.0.0.1', session_budget=pool, buffer_budget=budget) for n in range(2)]
@@ -453,6 +449,31 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             origin.close();await asyncio.sleep(0)
         self.assertEqual(pool.used,0)
         self.assertEqual(budget.used,0)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux kernel receive-queue regression')
+    async def test_udp_return_burst_fits_full_buffer_before_event_loop_can_drain(self):
+        loop=asyncio.get_running_loop()
+        origin=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);origin.bind(('127.0.0.1',0));origin.setblocking(False)
+        client=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);client.bind(('127.0.0.1',0));client.setblocking(False)
+        client.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,1048576)
+        route=relay.RelayRoute({**self.body,'transport':'udp','listen_port':0,'target_ip':'127.0.0.1',
+                               'target_port':origin.getsockname()[1]},'127.0.0.1')
+        await route.start()
+        try:
+            await loop.sock_sendto(client,b'begin',route.transport.get_extra_info('sockname'))
+            _,peer=await asyncio.wait_for(loop.sock_recvfrom(origin,128),2)
+            session=next(iter(route.sessions.values()))
+            self.assertGreaterEqual(session.receive_buffer_bytes,2097152)
+            # A real queued burst, with no opportunity for the relay to read mid-batch.
+            origin.setblocking(True)
+            for sequence in range(256):origin.sendto(sequence.to_bytes(4,'big')+bytes(1196),peer)
+            received=set()
+            for _ in range(256):
+                data=await asyncio.wait_for(loop.sock_recv(client,2048),2)
+                self.assertEqual(len(data),1200);received.add(int.from_bytes(data[:4],'big'))
+            self.assertEqual(received,set(range(256)))
+        finally:
+            origin.close();client.close();await route.close()
 
     async def test_daily_error_reset_preserves_live_udp_peer_and_recent_failures(self):
         class Echo(asyncio.DatagramProtocol):
@@ -677,7 +698,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_udp_receive_budget_rejects_excess_sessions_and_releases_on_close(self):
         route = relay.RelayRoute({**self.body, 'transport': 'udp', 'target_ip': '127.0.0.1'}, '127.0.0.1')
-        route.buffer_budget = relay.UDPReceiveBudget(128 * 1024)
+        route.buffer_budget = relay.UDPReceiveBudget(2 * 1024 * 1024)
         await route.start()
         try:
             allocated = route.receive_buffer_bytes
@@ -742,7 +763,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         origin, _ = await loop.create_datagram_endpoint(Echo, local_addr=('127.0.0.1', 0))
         routes, clients = [], []
-        budget = relay.UDPReceiveBudget(64 * 1024 * 1024)
+        budget = relay.UDPReceiveBudget(1024 * 1024 * 1024)
         try:
             for index in range(3):
                 route = relay.RelayRoute({**self.body, 'id': str(index), 'listen_port': 0, 'transport': 'udp', 'target_ip': '127.0.0.1', 'target_port': origin.get_extra_info('sockname')[1]}, '127.0.0.1')

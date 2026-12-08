@@ -46,6 +46,10 @@ def inside(source, sandbox, api_port=None, occupy_default=False):
         (sandbox / name).mkdir(parents=True, exist_ok=True)
     (sandbox / 'tmp').chmod(0o1777)
     run('mount', '-t', 'proc', 'proc', str(sandbox / 'proc'))
+    # Private mount-only tuning fixture; real kernel cap is prepared by disposable CI.
+    fake_core = sandbox/'qa/core'; fake_core.mkdir(parents=True)
+    (fake_core/'rmem_max').write_text('212992\n')
+    run('mount','--bind',str(fake_core),str(sandbox/'proc/sys/net/core'))
     shutil.copy('/etc/os-release', sandbox / 'etc/os-release')
     for name, value in {'passwd': 'root:x:0:0:root:/root:/bin/bash\n', 'group': 'root:x:0:\n',
                         'shadow': 'root:*:20000:0:99999:7:::\n', 'gshadow': 'root:*::\n'}.items():
@@ -130,6 +134,9 @@ if sys.argv[1] in ('restart', 'disable'):
     assert bad_domain.returncode != 0 and not Path('/etc/vps-control-relay-agent').exists()
     result = run('bash', bootstrap, *arguments, '--domain', 'manual.example', '--cdn-domain', 'edge.example', *(['--api-port', str(api_port)] if api_port else []))
     config_root = Path('/etc/vps-control-relay-agent')
+    udp_tuning = Path('/etc/sysctl.d/90-vps-control-relay-agent.conf')
+    assert 'net.core.rmem_max=1048576' in udp_tuning.read_text()
+    assert Path('/proc/sys/net/core/rmem_max').read_text().strip() == '1048576'
     config = json.loads((config_root / 'config.json').read_text())
     connection = json.loads(run('python3', '/usr/local/lib/vps-control-relay-agent/credentials.py').stdout)
     assert connection['agent_url'] == f'https://8.8.8.8:{expected_port}'
@@ -259,17 +266,34 @@ if sys.argv[1] in ('restart', 'disable'):
     assert changed.returncode != 0 and all((config_root / name).read_bytes() == value for name, value in before.items())
     # A syntactically valid but broken runtime must roll back without losing routes or identity.
     installed_agent = Path('/usr/local/lib/vps-control-relay-agent/agent.py').read_bytes()
+    tuning_before = udp_tuning.read_bytes()
+    Path('/proc/sys/net/core/rmem_max').write_text('4194304\n')
+    run('bash', bootstrap, *arguments, '--public-ip', '8.8.8.8')
+    assert Path('/proc/sys/net/core/rmem_max').read_text().strip() == '4194304'
+    assert udp_tuning.read_bytes() == tuning_before
+    Path('/proc/sys/net/core/rmem_max').write_text('212992\n')
     broken = Path('/qa/broken-agent')
     shutil.copytree('/qa/source/protocol-images/relay-agent', broken)
     (broken/'agent.py').write_text('raise SystemExit("Synthetic startup failure")\n')
     rejected = subprocess.run(['bash', str(broken/'install.sh')], capture_output=True, text=True)
     assert rejected.returncode != 0
+    assert Path('/proc/sys/net/core/rmem_max').read_text().strip() == '212992'
+    assert udp_tuning.read_bytes() == tuning_before
     assert Path('/usr/local/lib/vps-control-relay-agent/agent.py').read_bytes() == installed_agent
     assert state.read_bytes() == saved_routes
     assert all((config_root / name).read_bytes() == value for name, value in before.items())
     with urlopen(request, context=context, timeout=5) as response:
         restored = json.load(response)
         assert restored['routes'] == 1 and restored['failed_routes'] == 0
+    # Existing owner tuning is not overwritten, and failure before replacement does not restart.
+    pid_before=Path('/run/relay-test.pid').read_bytes()
+    udp_tuning.write_text('# Owner settings\nnet.core.rmem_max=262144\n')
+    foreign=udp_tuning.read_bytes()
+    rejected=subprocess.run(['bash',bootstrap,*arguments,'--public-ip','8.8.8.8'],capture_output=True,text=True)
+    assert rejected.returncode != 0 and udp_tuning.read_bytes() == foreign
+    assert Path('/run/relay-test.pid').read_bytes() == pid_before
+    assert Path('/proc/sys/net/core/rmem_max').read_text().strip() == '212992'
+    udp_tuning.write_bytes(tuning_before)
     run('systemctl', 'disable', 'vps-control-relay-agent.service')
     diagnostics = Path('/var/lib/vps-control-relay-agent/diagnostics')
     diagnostics.mkdir(exist_ok=True)

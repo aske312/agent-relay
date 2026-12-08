@@ -215,10 +215,8 @@ API_PORT = 9443
 PORT_MIN, PORT_MAX = 20000, 20999
 MAX_ROUTES, MAX_SESSIONS = 64, 4096
 TCP_IDLE_TIMEOUT = 300
-# Linux doubles this allocation. Keep room for concurrent sessions even on
-# hosts whose raised rmem_max would otherwise allow 2 MiB per upstream socket.
-UDP_RECEIVE_BUFFER = 256 * 1024
-UDP_MIN_RECEIVE_BUFFER = 64 * 1024
+# Linux doubles this request. Admission must fund the full burst buffer.
+UDP_RECEIVE_BUFFER = 1024 * 1024
 UDP_SESSION_IDLE_TIMEOUT = 60
 
 
@@ -967,19 +965,18 @@ class UDPReceiveBudget:
         if sock in self.allocations:
             raise ValueError('UDP socket already reserved')
         remaining = min(self.limit, self.headroom()) - self.used
-        if remaining < 128 * 1024:
-            self.rebalance()
-            remaining = min(self.limit, self.headroom()) - self.used
-        if remaining < 128 * 1024:
+        required = 2 * desired
+        if remaining < required:
             self.record_rejection('udp_memory_budget')
             raise OSError('UDP receive buffer budget exhausted')
-        if not shared:
-            desired = min(desired, self.session_buffer)
-        if self.pressure and not self.pressure.fits(min(2*desired, remaining)):
+        if self.pressure and not self.pressure.fits(required):
             self.record_rejection('udp_live_memory')
             raise OSError('UDP receive buffer live memory reserve exhausted')
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, min(desired, remaining // 2))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, desired)
         actual = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        if actual < desired * (2 if sys.platform.startswith('linux') else 1):
+            self.record_rejection('udp_memory_budget')
+            raise OSError('Kernel UDP receive limit is below the burst buffer requirement')
         if actual > remaining:
             self.record_rejection('udp_memory_budget')
             raise OSError('UDP receive buffer budget exhausted')
@@ -989,22 +986,8 @@ class UDPReceiveBudget:
         return actual
 
     def rebalance(self):
-        # Only shrink upstream sockets, never the listener shared by all clients.
-        # Reserve by the actual kernel allocation, not the requested SO_RCVBUF.
-        # Reclaim capacity within the configured budget without evicting
-        # established flows, including installations with a smaller budget.
-        target = max(UDP_MIN_RECEIVE_BUFFER, self.session_buffer // 2)
-        self.session_buffer = target
-        for sock, (previous, shared) in list(self.allocations.items()):
-            if shared or previous <= target:
-                continue
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, target)
-                actual = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
-            except OSError:
-                continue  # Keep its reservation until connection_lost releases it.
-            self.used += actual - previous
-            self.allocations[sock] = (actual, shared)
+        # Preserve live burst capacity; refuse new allocations instead.
+        return
 
     def allocated(self, sock):
         return self.allocations.get(sock, (0, False))[0]
@@ -1212,7 +1195,7 @@ class RelayRoute(asyncio.DatagramProtocol):
         try:
             if self.config['transport'] == 'udp':
                 self.receive_socket = sock
-                self.buffer_budget.reserve(sock, 256 * 1024, shared=True)
+                self.buffer_budget.reserve(sock, shared=True)
             sock.bind((self.listen_host, self.config['listen_port']))
             sock.setblocking(False)
             if self.config['transport'] == 'tcp':
