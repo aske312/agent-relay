@@ -2,7 +2,7 @@
   "id": "relay-agent",
   "source_branch": "test-agent",
   "name": "Relay Agent",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "installable": true,
   "status": "available",
   "kind": "agent",

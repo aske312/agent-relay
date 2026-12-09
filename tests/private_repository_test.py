@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import urllib.request
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('private_update', ROOT/'protocol-images/relay-agent/update.py')
@@ -42,6 +43,15 @@ class PrivateRepositoryTests(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertIn('## RU', text)
                 self.assertIn('## EN', text)
+                # The public README may link static badges and this product's
+                # releases; unrelated hosts and operational URLs remain banned.
+                for url in re.findall(r'https?://[^\s)<>]+', text):
+                    parsed = urlsplit(url)
+                    badge = (parsed.scheme == 'https' and parsed.netloc == 'img.shields.io'
+                             and parsed.path.startswith('/badge/'))
+                    own_releases = url == 'https://github.com/aske312/agent-relay/releases'
+                    self.assertTrue(path == ROOT/'README.md' and (badge or own_releases), url)
+                    text = text.replace(url, '')
                 self.assertIsNone(re.search(r'https?://|git@|relay-service|relay-service|\bPRO\b|\bLight\b', text, re.I))
 
     def test_bootstrap_selects_agent_channels_and_exports_them(self):
