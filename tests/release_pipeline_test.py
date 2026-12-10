@@ -78,6 +78,7 @@ class GitHubFixture:
             body = path.read_bytes(); self.files[tag, path.name] = body
             release['assets'].append({'name': path.name, 'state': 'uploaded', 'size': len(body),
                 'digest': 'sha256:' + hashlib.sha256(body).hexdigest(),
+                'url': publisher.updates.API_PREFIX + 'releases/assets/' + str(len(release['assets']) + 1),
                 'browser_download_url': f'https://github.com/aske312/agent-relay/releases/download/{tag}/{path.name}'})
             if self.fail_upload:
                 self.fail_upload = False
@@ -167,10 +168,13 @@ class ReleasePipelineTests(unittest.TestCase):
         verify_artifacts(self.output,self.plan)
         with self.assertRaises(ValueError): builder.build_release(self.root,self.output,{**self.plan,'tree':'f'*40})
 
-    def test_test_build_keeps_immutable_tag_without_release_records(self):
+    def test_test_build_publishes_immutable_canonical_prerelease(self):
         publisher.publish(self.github,self.plan,self.output)
         self.assertEqual(self.github.refs[self.plan['tag']],self.plan['commit'])
-        self.assertFalse(self.github.releases)
+        candidate = self.github.releases[self.plan['tag']]
+        self.assertFalse(candidate['draft'])
+        self.assertTrue(candidate['prerelease'])
+        self.assertEqual({a['name'] for a in candidate['assets']}, set(NAMES))
         count=len(self.github.mutations);publisher.publish(self.github,self.plan,self.output)
         self.assertEqual(len(self.github.mutations),count)
 
@@ -197,7 +201,7 @@ class ReleasePipelineTests(unittest.TestCase):
         production=self.production()
         with patch.object(publisher,'ROOT',self.root): publisher.publish(self.github,production,self.output)
         self.assertIn(self.plan['tag'],self.github.refs)
-        self.assertEqual(set(self.github.releases),{'agent-v1.6.11'})
+        self.assertEqual(set(self.github.releases),{self.plan['tag'],'agent-v1.6.11'})
         self.assertFalse(self.github.releases['agent-v1.6.11']['prerelease'])
         count=len(self.github.mutations);self.github.artifacts=[]
         with patch.object(publisher,'ROOT',self.root): publisher.publish(self.github,production,self.output)
@@ -205,6 +209,7 @@ class ReleasePipelineTests(unittest.TestCase):
 
     def test_unpublished_rc_cannot_authorize_production(self):
         production=self.production()
+        self.github.releases[self.plan['tag']]['draft']=True
         self.github.runs[0]['conclusion']='failure'
         with patch.object(publisher,'ROOT',self.root),self.assertRaises((ValueError,RuntimeError)): publisher.publish(self.github,production,self.output)
         self.assertNotIn('agent-v1.6.11',self.github.refs)
@@ -215,20 +220,24 @@ class ReleasePipelineTests(unittest.TestCase):
         for change in ({'conclusion':'failure'},{'event':'pull_request'},{'head_branch':'agent'},
                        {'head_repository':{'full_name':'another/repository'}},{'head_sha':'f'*40}):
             self.github.runs[0]={**original,**change}
-            with self.assertRaises(ValueError): publisher.updates.find_test_artifact(self.github.request,commit=self.plan['commit'],tag=self.plan['tag'])
+            with self.assertRaises(ValueError): publisher.legacy.find_test_artifact(self.github.request,commit=self.plan['commit'],tag=self.plan['tag'])
         self.github.runs[0]=original
         self.github.artifacts[0]['expired']=True
-        with self.assertRaises(ValueError): publisher.updates.find_test_artifact(self.github.request)
+        with self.assertRaises(ValueError): publisher.legacy.find_test_artifact(self.github.request)
 
-    def test_actions_source_validates_zip_and_does_not_query_releases(self):
+    def test_historical_actions_source_still_validates_zip_when_no_canonical_release_exists(self):
         self.production();calls=[]
+        self.github.releases.clear()
         def fetch(url, limit):
             calls.append(url)
             if url.endswith('/zip'): return self.github.candidate_archives[21]
             return json.dumps(self.github.request(url.removeprefix(publisher.updates.API_PREFIX))).encode()
-        with patch.object(publisher.updates,'fetch',side_effect=fetch): bundle=publisher.updates.test_release()
-        self.assertFalse(any('/releases/' in url for url in calls))
-        artifact=publisher.updates.find_test_artifact(self.github.request)
+        artifact=publisher.legacy.find_test_artifact(self.github.request)
+        bundle=publisher.updates.unpack_test_artifact(self.github.download_candidate(artifact),artifact)
+        with patch.object(publisher.updates,'fetch',side_effect=fetch):
+            with self.assertRaises(ValueError): publisher.updates.test_release()
+        self.assertFalse(any('/actions/' in url for url in calls))
+        artifact=publisher.legacy.find_test_artifact(self.github.request)
         self.assertEqual(bundle['digest'],'sha256:'+hashlib.sha256(bundle['_archive']).hexdigest())
         corrupted=self.github.candidate_archives[21]+b'corrupt'
         with self.assertRaises(ValueError): publisher.updates.unpack_test_artifact(corrupted,artifact)
@@ -239,9 +248,28 @@ class ReleasePipelineTests(unittest.TestCase):
         malicious=buffer.getvalue();forged={**artifact,'digest':'sha256:'+hashlib.sha256(malicious).hexdigest()}
         with self.assertRaises(ValueError): publisher.updates.unpack_test_artifact(malicious,forged)
 
+    def test_canonical_test_source_works_without_actions_and_rejects_corruption_without_fallback(self):
+        self.production();calls=[]
+        self.github.runs=[];self.github.artifacts=[]
+        def fetch(url, limit):
+            calls.append(url)
+            if '/releases/assets/' in url:
+                release=self.github.releases[self.plan['tag']]
+                asset=next(a for a in release['assets'] if a['url']==url)
+                return self.github.files[self.plan['tag'],asset['name']]
+            return json.dumps(self.github.request(url.removeprefix(publisher.updates.API_PREFIX))).encode()
+        with patch.object(publisher.updates,'fetch',side_effect=fetch):
+            bundle=publisher.updates.test_release()
+            self.assertEqual(bundle['_archive'],self.github.files[self.plan['tag'],NAMES[0]])
+            self.assertFalse(any('/actions/' in url for url in calls))
+            calls.clear()
+            self.github.files[self.plan['tag'],NAMES[0]]=b'corrupt'
+            with self.assertRaises(ValueError): publisher.updates.test_release()
+            self.assertFalse(any('/actions/' in url for url in calls))
+
     def test_artifact_metadata_cannot_claim_another_source_commit(self):
         self.production()
-        artifact=publisher.updates.find_test_artifact(self.github.request)
+        artifact=publisher.legacy.find_test_artifact(self.github.request)
         bundle=publisher.updates.unpack_test_artifact(self.github.candidate_archives[21],artifact)
         metadata=json.loads(bundle['_metadata']);metadata['commit']='f'*40
         buffer=io.BytesIO()
@@ -256,11 +284,11 @@ class ReleasePipelineTests(unittest.TestCase):
         merge=self.git('rev-parse','HEAD')
         self.github.runs[0]['head_sha']=merge
         self.github.commit_trees[merge]=self.plan['tree']
-        artifact=publisher.updates.find_test_artifact(self.github.request,commit=self.plan['commit'],tag=self.plan['tag'])
+        artifact=publisher.legacy.find_test_artifact(self.github.request,commit=self.plan['commit'],tag=self.plan['tag'])
         bundle=publisher.updates.unpack_test_artifact(self.github.candidate_archives[21],artifact)
         self.assertEqual(json.loads(bundle['_metadata'])['commit'],self.plan['commit'])
         self.github.commit_trees[merge]='f'*40
-        with self.assertRaises(ValueError): publisher.updates.find_test_artifact(self.github.request)
+        with self.assertRaises(ValueError): publisher.legacy.find_test_artifact(self.github.request)
 
     def test_stable_source_accepts_version_tags_and_rejects_test_releases(self):
         tag='agent-v1.6.12'

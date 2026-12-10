@@ -1,4 +1,4 @@
-"""Keep test builds in Actions and publish immutable stable releases.
+"""Publish immutable TEST and stable releases without Actions Storage.
 
 Retries reconcile existing drafts and reuse canonical archives. They never
 replace an immutable asset or silently retry an uncertain remote mutation.
@@ -14,6 +14,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 from release_metadata import NAMES, validate_release, verify_artifacts
+import legacy_test_candidate as legacy
 spec = importlib.util.spec_from_file_location('agent_test_source', ROOT/'protocol-images/relay-agent/update.py')
 updates = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(updates)
@@ -128,8 +129,8 @@ def versioned_release(github, plan, artifacts, folder):
 def publish(github, plan, artifacts):
     verify_artifacts(artifacts,plan)
     if plan['channel']=='test':
-        # Package artifacts are retained by Actions; no test Release is created.
-        reserve_tag(github,plan['tag'],plan['commit'])
+        with tempfile.TemporaryDirectory(prefix='canonical-candidate-') as name:
+            versioned_release(github, plan, artifacts, Path(name))
         return
     existing=find_release(github,plan['tag'])
     if not existing or existing.get('draft'):
@@ -137,12 +138,24 @@ def publish(github, plan, artifacts):
         candidate_commit=subprocess.check_output(['git','rev-parse',plan['candidate_tag']+'^{commit}'],cwd=ROOT,text=True).strip()
         candidate_tree=subprocess.check_output(['git','rev-parse',plan['candidate_tag']+'^{tree}'],cwd=ROOT,text=True).strip()
         if candidate_tree!=plan['tree']: raise ValueError('Production differs from the verified candidate')
-        artifact=updates.find_test_artifact(github.request,commit=candidate_commit,tag=plan['candidate_tag'])
-        bundle=updates.unpack_test_artifact(github.download_candidate(artifact),artifact)
         with tempfile.TemporaryDirectory(prefix='verified-candidate-') as name:
             folder=Path(name)
-            (folder/NAMES[0]).write_bytes(bundle['_archive'])
-            (folder/NAMES[1]).write_bytes(bundle['_metadata'])
+            candidate=find_release(github,plan['candidate_tag'])
+            if candidate is not None:
+                validate_release(candidate,plan['candidate_tag'],candidate_commit)
+                if candidate.get('prerelease') is not True:
+                    raise ValueError('Production requires a published TEST candidate')
+                github.download(plan['candidate_tag'],folder)
+                for asset in candidate['assets']:
+                    if digest(folder/asset['name']) != asset['digest']:
+                        raise ValueError('Candidate asset digest mismatch')
+            else:
+                # Compatibility for already published historical Actions candidates.
+                # New candidates always have a canonical prerelease.
+                artifact=legacy.find_test_artifact(github.request,commit=candidate_commit,tag=plan['candidate_tag'])
+                bundle=updates.unpack_test_artifact(github.download_candidate(artifact),artifact)
+                (folder/NAMES[0]).write_bytes(bundle['_archive'])
+                (folder/NAMES[1]).write_bytes(bundle['_metadata'])
             candidate_plan={**plan,'channel':'test','commit':candidate_commit,'release_version':plan['candidate_tag'].removeprefix('agent-')}
             verify_artifacts(folder,candidate_plan)
     with tempfile.TemporaryDirectory(prefix='canonical-release-') as name:
@@ -156,4 +169,4 @@ if __name__ == '__main__':
     args = parser.parse_args()
     plan = {key: os.environ['PLAN_' + key.upper()] for key in ('version', 'release_version', 'channel', 'commit', 'tree', 'candidate_tag', 'tag')}
     publish(GitHub(args.repository), plan, args.artifacts)
-    print(('Verified Actions candidate: ' if plan['channel']=='test' else 'Published stable release: ')+plan['release_version'])
+    print(('Published TEST prerelease: ' if plan['channel']=='test' else 'Published stable release: ')+plan['release_version'])

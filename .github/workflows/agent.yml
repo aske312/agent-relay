@@ -1,10 +1,19 @@
 name: Verify standalone Agent installer
-on:
+'on':
   workflow_dispatch:
-  push:
-    branches: [agent, test-agent]
-  pull_request:
-    branches: [agent, test-agent]
+    inputs:
+      expected_commit:
+        description: Exact checked source commit; supplied by workspace release coordinator
+        type: string
+        required: true
+      runner_label:
+        description: Unique label of the temporary local runner
+        type: string
+        required: true
+      coordinator_commit:
+        description: Verified workspace coordinator commit
+        type: string
+        required: true
 permissions:
   contents: read
 concurrency:
@@ -13,71 +22,116 @@ concurrency:
 jobs:
   stream-regressions:
     name: Stream regressions (Python ${{ matrix.python }})
-    runs-on: ubuntu-24.04
+    runs-on:
+    - self-hosted
+    - Linux
+    - X64
+    - ${{ inputs.runner_label }}
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.12']
+        python:
+        - '3.11'
+        - '3.12'
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python }}
-      - name: Check terminal errors, idle activity and half-close
-        run: |
-          sudo sysctl -w net.core.rmem_max="$(python -c 'from pathlib import Path; print(max(1048576,int(Path("/proc/sys/net/core/rmem_max").read_text())))')"
-          python tests/relay_agent_test.py AgentTests.test_cached_stream_errors_are_terminal_in_both_directions_and_free_resources AgentTests.test_route_shutdown_cancels_idle_pumps_and_releases_the_shared_budget AgentTests.test_one_way_tcp_stream_outlives_idle_timeout_in_both_directions AgentTests.test_truly_idle_tcp_session_is_still_closed AgentTests.test_real_tcp_roundtrip_supports_half_close_and_counters
-          python tests/relay_security_test.py
-          python tests/relay_chain_security_test.py
-          python tests/relay_diagnostics_test.py
-          python tests/relay_activation_test.py
+    - name: Require the requested source commit
+      env:
+        EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      run: if [ "$GITHUB_SHA" != "$EXPECTED_COMMIT" ] || [ "$WORKSPACE_COORDINATOR_COMMIT" != "$EXPECTED_COORDINATOR_COMMIT"
+        ]; then echo "Source or coordinator changed before dispatch" >&2; exit 1; fi
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v6
+      with:
+        python-version: ${{ matrix.python }}
+    - name: Isolate job Python dependencies
+      shell: bash
+      run: python "$WORKSPACE_RELEASE_TOOLS/job_environment.py"
+    - name: Check terminal errors, idle activity and half-close
+      run: |
+        sudo sysctl -w net.core.rmem_max="$(python -c 'from pathlib import Path; print(max(1048576,int(Path("/proc/sys/net/core/rmem_max").read_text())))')"
+        python tests/relay_agent_test.py AgentTests.test_cached_stream_errors_are_terminal_in_both_directions_and_free_resources AgentTests.test_route_shutdown_cancels_idle_pumps_and_releases_the_shared_budget AgentTests.test_one_way_tcp_stream_outlives_idle_timeout_in_both_directions AgentTests.test_truly_idle_tcp_session_is_still_closed AgentTests.test_real_tcp_roundtrip_supports_half_close_and_counters
+        python tests/relay_security_test.py
+        python tests/relay_chain_security_test.py
+        python tests/relay_diagnostics_test.py
+        python tests/relay_activation_test.py
   unsupported-python:
     name: Reject unsupported Python before installation
-    runs-on: ubuntu-24.04
+    runs-on:
+    - self-hosted
+    - Linux
+    - X64
+    - ${{ inputs.runner_label }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.10'
-      - run: python tests/private_repository_test.py PrivateRepositoryTests.test_installer_checks_python_before_mutation
+    - name: Require the requested source commit
+      env:
+        EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      run: if [ "$GITHUB_SHA" != "$EXPECTED_COMMIT" ] || [ "$WORKSPACE_COORDINATOR_COMMIT" != "$EXPECTED_COORDINATOR_COMMIT"
+        ]; then echo "Source or coordinator changed before dispatch" >&2; exit 1; fi
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.10'
+    - name: Isolate job Python dependencies
+      shell: bash
+      run: python "$WORKSPACE_RELEASE_TOOLS/job_environment.py"
+    - run: python tests/private_repository_test.py PrivateRepositoryTests.test_installer_checks_python_before_mutation
   verify:
-    runs-on: ubuntu-24.04
+    runs-on:
+    - self-hosted
+    - Linux
+    - X64
+    - ${{ inputs.runner_label }}
     steps:
-      - uses: actions/checkout@v7
-      - run: python3 -m pip install -r scripts/requirements-build.txt
-      - name: Check installer routing to Agent
-        run: |
-          bash -n tests/fixtures/installer/install.sh
-          sudo env INSTALLER_SOURCE_DIR=tests/fixtures/installer python3 tests/installer_routing_test.py
-      - name: Check shell syntax and credentials export
-        run: |
-          sudo sysctl -w net.core.rmem_max="$(python3 -c 'from pathlib import Path; print(max(1048576,int(Path("/proc/sys/net/core/rmem_max").read_text())))')"
-          bash -n install.sh scripts/install-agent.sh protocol-images/relay-agent/install.sh protocol-images/relay-agent/uninstall.sh
-          python3 tests/relay_standalone_test.py
-          python3 tests/relay_agent_test.py
-          python3 tests/relay_diagnostics_test.py
-          python3 tests/relay_security_test.py
-          python3 tests/relay_chain_security_test.py
-          python3 tests/relay_activation_test.py
-          python3 tests/relay_update_test.py
-          python3 tests/panel_delivery_test.py
-          python3 tests/compact_delivery_test.py
-          python3 tests/delivery_publication_test.py
-          python3 tests/private_repository_test.py
-          python3 scripts/audit-migration.py --check
-          python3 tests/release_pipeline_test.py
-      - name: Install twice in isolated namespaces without a panel
-        run: |
-          sudo python3 tests/relay_standalone_smoke.py .
-          sudo python3 tests/relay_standalone_smoke.py . --occupy-default
-          sudo python3 tests/relay_standalone_smoke.py . --api-port 19443
-      - name: Verify authenticated manual update through systemd
-        run: sudo python3 tests/relay_update_smoke.py
-      - name: Verify native runtime networking inside the Agent sandbox
-        run: sudo python3 tests/relay_systemd_smoke.py
+    - name: Require the requested source commit
+      env:
+        EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      run: if [ "$GITHUB_SHA" != "$EXPECTED_COMMIT" ] || [ "$WORKSPACE_COORDINATOR_COMMIT" != "$EXPECTED_COORDINATOR_COMMIT"
+        ]; then echo "Source or coordinator changed before dispatch" >&2; exit 1; fi
+    - uses: actions/checkout@v7
+    - name: Isolate job Python dependencies
+      shell: bash
+      run: python "$WORKSPACE_RELEASE_TOOLS/job_environment.py"
+    - run: python3 -m pip install -r scripts/requirements-build.txt
+    - name: Check installer routing to Agent
+      run: |
+        bash -n tests/fixtures/installer/install.sh
+        sudo env INSTALLER_SOURCE_DIR=tests/fixtures/installer python3 tests/installer_routing_test.py
+    - name: Check shell syntax and credentials export
+      run: |
+        sudo sysctl -w net.core.rmem_max="$(python3 -c 'from pathlib import Path; print(max(1048576,int(Path("/proc/sys/net/core/rmem_max").read_text())))')"
+        bash -n install.sh scripts/install-agent.sh protocol-images/relay-agent/install.sh protocol-images/relay-agent/uninstall.sh
+        python3 tests/relay_standalone_test.py
+        python3 tests/relay_agent_test.py
+        python3 tests/relay_diagnostics_test.py
+        python3 tests/relay_security_test.py
+        python3 tests/relay_chain_security_test.py
+        python3 tests/relay_activation_test.py
+        python3 tests/relay_update_test.py
+        python3 tests/panel_delivery_test.py
+        python3 tests/compact_delivery_test.py
+        python3 tests/delivery_publication_test.py
+        python3 tests/private_repository_test.py
+        python3 scripts/audit-migration.py --check
+        python3 tests/release_pipeline_test.py
+    - name: Install twice in isolated namespaces without a panel
+      run: |
+        sudo python3 tests/relay_standalone_smoke.py .
+        sudo python3 tests/relay_standalone_smoke.py . --occupy-default
+        sudo python3 tests/relay_standalone_smoke.py . --api-port 19443
+    - name: Verify authenticated manual update through systemd
+      run: sudo python3 tests/relay_update_smoke.py
+    - name: Verify native runtime networking inside the Agent sandbox
+      run: sudo python3 tests/relay_systemd_smoke.py
   plan:
-    needs: [verify, stream-regressions, unsupported-python]
-    runs-on: ubuntu-24.04
+    needs:
+    - verify
+    - stream-regressions
+    - unsupported-python
+    runs-on:
+    - self-hosted
+    - Linux
+    - X64
+    - ${{ inputs.runner_label }}
     outputs:
       version: ${{ steps.version.outputs.version }}
       release_version: ${{ steps.version.outputs.release_version }}
@@ -87,83 +141,140 @@ jobs:
       candidate_tag: ${{ steps.version.outputs.candidate_tag }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Select verified release identity
-        id: version
-        env:
-          RELEASE_CHANNEL: ${{ (github.ref_name == 'agent' || github.base_ref == 'agent') && 'production' || 'test' }}
-        run: python3 scripts/release-version.py --channel "$RELEASE_CHANNEL" --github-output "$GITHUB_OUTPUT" --json
+    - name: Require the requested source commit
+      env:
+        EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      run: if [ "$GITHUB_SHA" != "$EXPECTED_COMMIT" ] || [ "$WORKSPACE_COORDINATOR_COMMIT" != "$EXPECTED_COORDINATOR_COMMIT"
+        ]; then echo "Source or coordinator changed before dispatch" >&2; exit 1; fi
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Isolate job Python dependencies
+      shell: bash
+      run: python "$WORKSPACE_RELEASE_TOOLS/job_environment.py"
+    - name: Select verified release identity
+      id: version
+      env:
+        RELEASE_CHANNEL: ${{ (github.ref_name == 'agent' || github.base_ref == 'agent') && 'production' || 'test' }}
+      run: python3 scripts/release-version.py --channel "$RELEASE_CHANNEL" --github-output "$GITHUB_OUTPUT" --json
+    - name: 'Verified Release draft transport: prepare'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        RELEASE_COMMIT: ${{ steps.version.outputs.commit }}
+        RELEASE_CHANNEL: ${{ steps.version.outputs.channel }}
+      run: python3 "$WORKSPACE_RELEASE_TOOLS/release_transport.py" prepare --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
+        --channel "$RELEASE_CHANNEL"
+    permissions:
+      contents: write
   package:
     needs: plan
-    runs-on: ubuntu-24.04
-    outputs:
-      artifact_name: ${{ steps.artifact.outputs.name }}
+    runs-on:
+    - self-hosted
+    - Linux
+    - X64
+    - ${{ inputs.runner_label }}
     steps:
-      - name: Select artifact identity
-        id: artifact
-        env:
-          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-        run: echo "name=${RELEASE_TAG}-attempt.${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Build verified Agent archive
-        env:
-          PLAN_VERSION: ${{ needs.plan.outputs.version }}
-          PLAN_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
-          PLAN_CHANNEL: ${{ needs.plan.outputs.channel }}
-          PLAN_COMMIT: ${{ needs.plan.outputs.commit }}
-          PLAN_TREE: ${{ needs.plan.outputs.tree }}
-          PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
-          PLAN_TAG: ${{ needs.plan.outputs.tag }}
-        run: python3 scripts/build-release.py
-      - run: python3 -m pip install -r scripts/requirements-build.txt
-      - name: Verify compact compatibility delivery against canonical runtime
-        run: python3 scripts/delivery_delta.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.artifact.outputs.name }}
-          path: outputs/relay-agent*
-          if-no-files-found: error
-          retention-days: 90
+    - name: Require the requested source commit
+      env:
+        EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      run: if [ "$GITHUB_SHA" != "$EXPECTED_COMMIT" ] || [ "$WORKSPACE_COORDINATOR_COMMIT" != "$EXPECTED_COORDINATOR_COMMIT"
+        ]; then echo "Source or coordinator changed before dispatch" >&2; exit 1; fi
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Isolate job Python dependencies
+      shell: bash
+      run: python "$WORKSPACE_RELEASE_TOOLS/job_environment.py"
+    - name: Build verified Agent archive
+      env:
+        PLAN_VERSION: ${{ needs.plan.outputs.version }}
+        PLAN_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+        PLAN_CHANNEL: ${{ needs.plan.outputs.channel }}
+        PLAN_COMMIT: ${{ needs.plan.outputs.commit }}
+        PLAN_TREE: ${{ needs.plan.outputs.tree }}
+        PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
+        PLAN_TAG: ${{ needs.plan.outputs.tag }}
+      run: python3 scripts/build-release.py
+    - run: python3 -m pip install -r scripts/requirements-build.txt
+    - name: Verify compact compatibility delivery against canonical runtime
+      run: python3 scripts/delivery_delta.py
+    - name: 'Verified Release draft transport: upload'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+        RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
+      run: python3 "$WORKSPACE_RELEASE_TOOLS/release_transport.py" upload --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
+        --channel "$RELEASE_CHANNEL" --file outputs/relay-agent.tar.gz
+    - name: 'Verified Release draft transport: upload'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+        RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
+      run: python3 "$WORKSPACE_RELEASE_TOOLS/release_transport.py" upload --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
+        --channel "$RELEASE_CHANNEL" --file outputs/relay-agent-version.json
+    permissions:
+      contents: write
   release:
-    if: github.event_name == 'push'
-    needs: [plan, package]
-    runs-on: ubuntu-24.04
+    if: github.event_name == 'workflow_dispatch'
+    needs:
+    - plan
+    - package
+    runs-on:
+    - self-hosted
+    - Linux
+    - X64
+    - ${{ inputs.runner_label }}
     permissions:
       contents: write
       actions: read
     concurrency: agent-release-${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: actions/download-artifact@v5
-        with:
-          name: ${{ needs.package.outputs.artifact_name }}
-          path: outputs
-      - run: python3 -m pip install -r scripts/requirements-build.txt
-      - name: Publish stable release or register test artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PLAN_VERSION: ${{ needs.plan.outputs.version }}
-          PLAN_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
-          PLAN_CHANNEL: ${{ needs.plan.outputs.channel }}
-          PLAN_COMMIT: ${{ needs.plan.outputs.commit }}
-          PLAN_TREE: ${{ needs.plan.outputs.tree }}
-          PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
-          PLAN_TAG: ${{ needs.plan.outputs.tag }}
-        run: python3 scripts/publish-release.py
-      - name: Publish signed private delivery package
-        env:
-          AGENT_RELEASE_SIGNING_KEY: ${{ secrets.AGENT_RELEASE_SIGNING_KEY }}
-          PLAN_VERSION: ${{ needs.plan.outputs.version }}
-          PLAN_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
-          PLAN_CHANNEL: ${{ needs.plan.outputs.channel }}
-          PLAN_COMMIT: ${{ needs.plan.outputs.commit }}
-          PLAN_TREE: ${{ needs.plan.outputs.tree }}
-          PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
-          PLAN_TAG: ${{ needs.plan.outputs.tag }}
-        run: python3 scripts/publish-delivery.py
+    - name: Require the requested source commit
+      env:
+        EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      run: if [ "$GITHUB_SHA" != "$EXPECTED_COMMIT" ] || [ "$WORKSPACE_COORDINATOR_COMMIT" != "$EXPECTED_COORDINATOR_COMMIT"
+        ]; then echo "Source or coordinator changed before dispatch" >&2; exit 1; fi
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Isolate job Python dependencies
+      shell: bash
+      run: python "$WORKSPACE_RELEASE_TOOLS/job_environment.py"
+    - name: 'Verified Release draft transport: download'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+        RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
+      run: python3 "$WORKSPACE_RELEASE_TOOLS/release_transport.py" download --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
+        --channel "$RELEASE_CHANNEL" --name relay-agent.tar.gz --name relay-agent-version.json
+    - run: python3 -m pip install -r scripts/requirements-build.txt
+    - name: Publish stable release or register test artifact
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PLAN_VERSION: ${{ needs.plan.outputs.version }}
+        PLAN_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+        PLAN_CHANNEL: ${{ needs.plan.outputs.channel }}
+        PLAN_COMMIT: ${{ needs.plan.outputs.commit }}
+        PLAN_TREE: ${{ needs.plan.outputs.tree }}
+        PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
+        PLAN_TAG: ${{ needs.plan.outputs.tag }}
+      run: python3 scripts/publish-release.py
+    - name: Publish signed private delivery package
+      env:
+        AGENT_RELEASE_SIGNING_KEY: ${{ secrets.AGENT_RELEASE_SIGNING_KEY }}
+        PLAN_VERSION: ${{ needs.plan.outputs.version }}
+        PLAN_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+        PLAN_CHANNEL: ${{ needs.plan.outputs.channel }}
+        PLAN_COMMIT: ${{ needs.plan.outputs.commit }}
+        PLAN_TREE: ${{ needs.plan.outputs.tree }}
+        PLAN_CANDIDATE_TAG: ${{ needs.plan.outputs.candidate_tag }}
+        PLAN_TAG: ${{ needs.plan.outputs.tag }}
+      run: python3 scripts/publish-delivery.py
+run-name: Local ${{ github.workflow }} · ${{ inputs.expected_commit }} · ${{ inputs.runner_label }}
+env:
+  PYTHONUTF8: '1'
+  EXPECTED_COORDINATOR_COMMIT: ${{ inputs.coordinator_commit }}

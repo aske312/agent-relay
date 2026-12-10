@@ -247,46 +247,6 @@ def release_asset(release, selected='stable'):
     return asset
 
 
-def find_test_artifact(fetch_json, commit=None, tag=None):
-    query = 'actions/workflows/agent.yml/runs?branch=test-agent&event=push&status=success&per_page=100'
-    if commit:
-        if not re.fullmatch(r'[0-9a-f]{40}', commit): raise ValueError('Invalid candidate commit')
-    for run in fetch_json(query).get('workflow_runs', []):
-        if (run.get('status') != 'completed' or run.get('conclusion') != 'success'
-                or run.get('event') != 'push' or run.get('head_branch') != 'test-agent'
-                or not re.fullmatch(r'[0-9a-f]{40}', run.get('head_sha', ''))):
-            continue
-        if (run.get('head_repository') or {}).get('full_name', REPOSITORY) != REPOSITORY: continue
-        if type(run.get('id')) is not int or run['id'] <= 0: continue
-        records = fetch_json('actions/runs/'+str(run['id'])+'/artifacts?per_page=100').get('artifacts', [])
-        candidates = []
-        for artifact in records:
-            match = re.fullmatch(r'(agent-v\d+\.\d+\.\d+-rc\.[1-9]\d*)-attempt\.([1-9]\d*)', artifact.get('name', ''))
-            if not match or (tag and match[1] != tag) or artifact.get('expired') is not False: continue
-            if (type(artifact.get('id')) is not int or artifact['id'] <= 0
-                    or type(artifact.get('size_in_bytes')) is not int or not 0 < artifact['size_in_bytes'] <= 6*1024*1024
-                    or not re.fullmatch(r'sha256:[0-9a-f]{64}', artifact.get('digest', ''))
-                    or not re.fullmatch(re.escape(API_PREFIX)+r'actions/artifacts/[1-9]\d*/zip', artifact.get('archive_download_url', ''))):
-                raise ValueError('Invalid test artifact')
-            if artifact['archive_download_url'] != API_PREFIX+'actions/artifacts/'+str(artifact['id'])+'/zip':
-                raise ValueError('Artifact download identity differs')
-            candidates.append((int(match[2]), {**artifact, 'candidate_tag':match[1], 'candidate_commit':run['head_sha']}))
-        if candidates:
-            chosen = max(candidates,key=lambda row:row[0])[1]
-            reference = fetch_json('git/ref/tags/'+chosen['candidate_tag'])['object']
-            canonical = reference.get('sha','')
-            if reference.get('type') != 'commit' or not re.fullmatch(r'[0-9a-f]{40}',canonical) or (commit and canonical != commit):
-                raise ValueError('Test artifact does not match its verified tag')
-            chosen['candidate_commit'] = canonical
-            if canonical != run['head_sha']:
-                original_tree = fetch_json('git/commits/'+canonical)['tree']['sha']
-                tested_tree = fetch_json('git/commits/'+run['head_sha'])['tree']['sha']
-                if original_tree != tested_tree: raise ValueError('Workflow and candidate code differ')
-                chosen['candidate_tree'] = tested_tree
-            return chosen
-    raise ValueError('No verified test build is available')
-
-
 def unpack_test_artifact(data, artifact):
     if len(data) > 6*1024*1024 or 'sha256:'+hashlib.sha256(data).hexdigest() != artifact['digest']:
         raise ValueError('Test artifact checksum mismatch')
@@ -314,8 +274,43 @@ def unpack_test_artifact(data, artifact):
 
 
 def test_release():
-    artifact = find_test_artifact(lambda path:json.loads(fetch(API_PREFIX+path,8*1024*1024)))
-    return unpack_test_artifact(fetch(artifact['archive_download_url'],6*1024*1024),artifact)
+    candidates = []
+    page = 1
+    while True:
+        rows = json.loads(fetch(API_PREFIX+f'releases?per_page=100&page={page}',8*1024*1024))
+        for release in rows:
+            match = re.fullmatch(r'agent-v(\d+)\.(\d+)\.(\d+)-rc\.([1-9]\d*)',release.get('tag_name',''))
+            if (match and release.get('draft') is False and release.get('prerelease') is True
+                    and release.get('published_at') and re.fullmatch(r'[0-9a-f]{40}',release.get('target_commitish',''))):
+                candidates.append((tuple(map(int,match.groups())),release))
+        if len(rows)<100: break
+        page+=1
+    if candidates:
+        release=max(candidates,key=lambda item:item[0])[1]
+        release_asset(release,'test')
+        assets={a['name']:a for a in release.get('assets',[])}
+        if len(release['assets'])!=2 or set(assets)!={'relay-agent.tar.gz','relay-agent-version.json'}:
+            raise ValueError('Invalid release')
+        files={}
+        for name,asset in assets.items():
+            limit=5*1024*1024 if name.endswith('.tar.gz') else 8192
+            if (asset.get('state')!='uploaded' or type(asset.get('size')) is not int
+                    or not 0<asset['size']<=limit
+                    or not re.fullmatch(r'sha256:[0-9a-f]{64}',asset.get('digest',''))
+                    or not re.fullmatch(re.escape(API_PREFIX)+r'releases/assets/[1-9]\d*',asset.get('url',''))):
+                raise ValueError('Invalid release')
+            raw=fetch(asset['url'],limit)
+            if len(raw)!=asset['size'] or 'sha256:'+hashlib.sha256(raw).hexdigest()!=asset['digest']:
+                raise ValueError('Release checksum mismatch')
+            files[name]=raw
+        stream=io.BytesIO()
+        with zipfile.ZipFile(stream,'w') as bundle:
+            for name,raw in files.items(): bundle.writestr(name,raw)
+        raw=stream.getvalue()
+        tree=json.loads(fetch(API_PREFIX+'git/commits/'+release['target_commitish'],65536))['tree']['sha']
+        return unpack_test_artifact(raw,{'digest':'sha256:'+hashlib.sha256(raw).hexdigest(),
+            'candidate_commit':release['target_commitish'],'candidate_tag':release['tag_name'],'candidate_tree':tree})
+    raise ValueError('No published test release')
 
 
 def unpack(archive, destination, selected='stable'):
