@@ -26,7 +26,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix='relay-update-smoke-') as folder:
         root = Path(folder); root.chmod(0o755)
         runtime = root/'runtime'; runtime.mkdir(mode=0o755)
-        for name in ('agent.py','addresses.py'): shutil.copy(source/name, runtime/name)
+        for name in ('agent.py','addresses.py'):
+            shutil.copy(source/name, runtime/name)
+            (runtime/name).chmod(0o644)  # Fixture code must be readable by the unprivileged service user.
         config = root/'config'; config.mkdir(mode=0o755)
         state = root/'state'; state.mkdir(mode=0o700)
         user = pwd.getpwnam('nobody'); os.chown(state, user.pw_uid, user.pw_gid)
