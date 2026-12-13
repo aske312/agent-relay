@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import hashlib
 import importlib.util
 import json
@@ -33,6 +34,16 @@ def free_port():
 
 
 class ValidationTests(unittest.TestCase):
+    def test_udp_socket_feedback_updates_local_error_categories(self):
+        route = relay.RelayRoute({'id': 'test', 'transport': 'udp', 'listen_port': 20001, 'target_ip': '1.1.1.1', 'target_port': 443})
+        route.error_received(OSError(errno.EMSGSIZE, 'private OS detail'))
+        upstream = relay.UpstreamUDP(route, ('127.0.0.1', 12345))
+        upstream.error_received(OSError(errno.ENETUNREACH, 'private OS detail'))
+        upstream.error_received(OSError(errno.ECONNREFUSED, 'private OS detail'))
+        self.assertEqual(route.error_counts, {'udp_message_too_large': 1, 'udp_network_unreachable': 1, 'udp_upstream_error': 1})
+        self.assertEqual(route.dropped_packets, 0)
+        self.assertNotIn('private OS detail', json.dumps(route.error_counts))
+
     def test_tcp_and_udp_admission_share_memory_without_evicting_active_slots(self):
         buffers = relay.UDPReceiveBudget(4*1048576)
         buffers.used = 3*1048576
@@ -907,6 +918,40 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item.ingress,{1})
         item.transport=Mock();item.reply(packet)
         self.assertEqual(item.returned,set());item.transport.sendto.assert_not_called()
+
+    async def test_multisize_measurement_is_authenticated_bounded_and_transient(self):
+        class Echo(asyncio.DatagramProtocol):
+            def connection_made(self, transport): self.transport = transport
+            def datagram_received(self, data, peer): self.transport.sendto(data, peer)
+        loop = asyncio.get_running_loop()
+        origin, _ = await loop.create_datagram_endpoint(Echo, local_addr=('127.0.0.1', 0))
+        await self.agent.dispatch('PUT', '/v1/routes/test', self.headers, self.body)
+        before = (self.agent.state_dir/'routes.json').read_bytes()
+        identity, key = 'a'*32, 'b'*64
+        request = dict(route_id='test', target_ip='1.1.1.1', target_port=origin.get_extra_info('sockname')[1],
+                       key=key, ttl_seconds=30, packet_sizes=relay.MEASUREMENT_SIZES)
+        validate = relay.validate_measurement
+        try:
+            with patch.object(relay, 'validate_measurement', side_effect=lambda i, b, own: {**validate(i, b, own), 'target_ip': '127.0.0.1'}):
+                started = await self.agent.dispatch('PUT', '/v1/measurements/'+identity, self.headers, request)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                client.bind(('127.0.0.1', 0)); client.setblocking(False)
+                for number in range(100):
+                    packet = relay.packet(identity, key, number, relay.MEASUREMENT_SIZES)
+                    self.assertEqual(len(packet), relay.MEASUREMENT_SIZES[number % 4])
+                    if len(packet) != 1200: self.assertIsNone(relay.sequence(packet, identity, key))
+                    await loop.sock_sendto(client, packet, ('127.0.0.1', started['listen_port']))
+                    self.assertEqual(await asyncio.wait_for(loop.sock_recv(client, 2048), 3), packet)
+            observed = await self.agent.dispatch('GET', '/v1/measurements/'+identity, self.headers, {})
+            self.assertEqual(observed['sent_sequences'], list(range(100)))
+            self.assertEqual(len(observed['rtt_samples']), 100)
+            self.assertEqual(observed['packet_sizes'], [256, 768, 1200, 1400])
+            self.assertNotIn(key, json.dumps(observed))
+            for sizes in ([64], [256, 768, 1200, 1400.0], [256]*100):
+                with self.assertRaises(ValueError): validate(identity, {**request, 'packet_sizes': sizes}, [])
+            await self.agent.dispatch('DELETE', '/v1/measurements/'+identity, self.headers, {})
+            self.assertEqual((self.agent.state_dir/'routes.json').read_bytes(), before)
+        finally: origin.close()
 
     async def test_no_return_traffic_is_observed_per_active_session(self):
         route=relay.RelayRoute({**self.body,'id':'test'})

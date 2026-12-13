@@ -21,7 +21,7 @@ def git(*args, data=None):
     return subprocess.check_output(['git', *args], cwd=ROOT, input=data).decode().strip()
 
 
-def publish(folder, plan, key):
+def publish(folder, plan, key, bootstrap=None):
     verify_artifacts(folder, plan)
     selected = 'test' if plan['channel'] == 'test' else 'stable'
     reference = 'refs/notes/agent-updates-'+selected
@@ -46,8 +46,23 @@ def publish(folder, plan, key):
         before, after = map(updates.release_order, (previous_value['release_version'], value['release_version']))
         if after < before or (after == before and previous_value['digest'] != value['digest']):
             raise ValueError('Private delivery must not downgrade or replace an immutable release')
+    files = [('metadata.json', envelope), ('relay-agent.tar.gz', (folder/'relay-agent.tar.gz').read_bytes())]
+    if bootstrap is not None:
+        # Fresh hosts cannot reconstruct a delta. Publish the exact canonical
+        # archive with its own signature, using the same controller-only access.
+        verify_artifacts(bootstrap, plan)
+        full = bootstrap/'relay-agent-version.json'
+        with tempfile.TemporaryDirectory(prefix='bootstrap-signing-') as name:
+            secret = Path(name)/'key.pem'
+            secret.write_text(key); secret.chmod(0o600)
+            signature = subprocess.check_output(['openssl', 'pkeyutl', '-sign', '-rawin',
+                '-inkey', str(secret), '-in', str(full)], timeout=5)
+        signed = json.dumps({'metadata': base64.b64encode(full.read_bytes()).decode(),
+            'signature': base64.b64encode(signature).decode()}, separators=(',', ':')).encode()
+        updates.signed_metadata(json.loads(signed), selected)
+        files += [('bootstrap-metadata.json', signed), ('relay-agent-bootstrap.tar.gz', (bootstrap/'relay-agent.tar.gz').read_bytes())]
     blobs = []
-    for name, data in [('metadata.json', envelope), ('relay-agent.tar.gz', (folder/'relay-agent.tar.gz').read_bytes())]:
+    for name, data in files:
         sha = git('hash-object', '-w', '--stdin', data=data)
         blobs.append(f'100644 blob {sha}\t{name}\n')
     tree = git('mktree', data=''.join(blobs).encode())
@@ -65,5 +80,5 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='compact-delivery-') as name:
         folder = Path(name)
         delivery_delta.build(ROOT/'outputs', folder, plan, delivery_delta.load_bases(ROOT))
-        publish(folder, plan, os.environ['AGENT_RELEASE_SIGNING_KEY'])
+        publish(folder, plan, os.environ['AGENT_RELEASE_SIGNING_KEY'], bootstrap=ROOT/'outputs')
     print('Private delivery package published')

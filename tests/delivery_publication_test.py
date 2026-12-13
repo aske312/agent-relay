@@ -53,6 +53,15 @@ class DeliveryPublicationTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError): publisher.publish(self.output, self.plan, self.key)
         self.assertEqual(self.fixture.git('ls-remote', 'origin', reference), before)
 
+    def test_full_bootstrap_is_signed_and_published_with_update_in_the_same_git_tree(self):
+        publisher.publish(self.output, self.plan, self.key, bootstrap=self.output)
+        reference = 'refs/notes/agent-updates-test'
+        def read(name): return subprocess.check_output(['git', '--git-dir', str(self.remote), 'show', reference+':'+name])
+        metadata = publisher.updates.signed_metadata(json.loads(read('bootstrap-metadata.json')), 'test')
+        self.assertEqual(metadata['digest'], publisher.delivery_delta.sha256(self.output/'relay-agent.tar.gz'))
+        self.assertEqual(read('relay-agent-bootstrap.tar.gz'), (self.output/'relay-agent.tar.gz').read_bytes())
+        self.assertEqual(metadata['commit'], self.plan['commit'])
+
     def test_older_candidate_cannot_replace_newer_delivery(self):
         publisher.publish(self.output, self.plan, self.key)
         old = self.plan

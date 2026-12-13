@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unprivileged, bounded TCP/UDP relay with a separate TLS control plane."""
 import asyncio
+import errno
 import base64
 import hashlib
 import hmac
@@ -38,6 +39,11 @@ class SecurityError(ValueError):
 def address(value):
     ip = ipaddress.ip_address(value)
     return str(getattr(ip, 'ipv4_mapped', None) or ip)
+
+
+def udp_error(error, fallback):
+    code = getattr(error, 'errno', None)
+    return 'udp_message_too_large' if code == errno.EMSGSIZE else 'udp_network_unreachable' if code in (errno.ENETUNREACH, errno.EHOSTUNREACH) else fallback
 
 
 def authentication(value):
@@ -1106,8 +1112,8 @@ class UpstreamUDP(asyncio.DatagramProtocol):
         elif not self.route.closed:
             self.route.failure('udp_buffer_full', dropped=True)
 
-    def error_received(self, _exc):
-        self.route.failure('udp_upstream_error')
+    def error_received(self, exc):
+        self.route.failure(udp_error(exc, 'udp_upstream_error'))
 
 
 class RelayRoute(asyncio.DatagramProtocol):
@@ -1178,8 +1184,8 @@ class RelayRoute(asyncio.DatagramProtocol):
         self.received_packets += 1
         self.last_received_at = int(time.time())
 
-    def error_received(self, _exc):
-        self.failure('udp_listener_error')
+    def error_received(self, exc):
+        self.failure(udp_error(exc, 'udp_listener_error'))
 
     async def start(self):
         # Exclusive reservation; do not share a port with an existing protocol.
@@ -1486,25 +1492,27 @@ class RelayRoute(asyncio.DatagramProtocol):
 MAGIC = b'RLY2'
 COUNT = 100
 SIZE = 1200
+MEASUREMENT_SIZES = [256, 768, 1200, 1400]
 
 
-def packet(identity, key, sequence):
+def packet(identity, key, sequence, packet_sizes=None):
     body = MAGIC + bytes.fromhex(identity) + struct.pack('!H', sequence)
-    body += bytes(SIZE - 32 - len(body))
+    body += bytes((packet_sizes or [SIZE])[sequence % len(packet_sizes or [SIZE])] - 32 - len(body))
     return body + hmac.digest(bytes.fromhex(key), body, 'sha256')
 
 
-def sequence(data, identity, key):
-    if len(data) != SIZE or data[:20] != MAGIC + bytes.fromhex(identity): return None
+def sequence(data, identity, key, packet_sizes=None):
+    if len(data) < 54 or data[:20] != MAGIC + bytes.fromhex(identity): return None
     if not hmac.compare_digest(data[-32:], hmac.digest(bytes.fromhex(key), data[:-32], 'sha256')): return None
     number = struct.unpack('!H', data[20:22])[0]
-    return number if number < COUNT else None
+    sizes = packet_sizes or [SIZE]
+    return number if number < COUNT and len(data) == sizes[number % len(sizes)] else None
 
 
 class Replies(asyncio.DatagramProtocol):
     def __init__(self, owner): self.owner = owner
     def datagram_received(self, data, _address): self.owner.reply(data)
-    def error_received(self, _error): self.owner.socket_errors += 1
+    def error_received(self, error): self.owner.socket_error(error)
 
 
 class Measurement(asyncio.DatagramProtocol):
@@ -1515,12 +1523,19 @@ class Measurement(asyncio.DatagramProtocol):
         self.ingress, self.forwarded, self.returned, self.egress = set(), set(), set(), set()
         self.clients, self.started = {}, {}
         self.rtts = []
+        self.rtt_samples = []
+        self.socket_error_counts = {}
         self.local_drops = self.socket_errors = 0
         self.transport = self.upstream = None
         self.closed = False
 
     def connection_made(self, transport): self.transport = transport
-    def error_received(self, _error): self.socket_errors += 1
+    def socket_error(self, error):
+        self.socket_errors += 1
+        code = 'message_too_large' if getattr(error, 'errno', None) == errno.EMSGSIZE else 'network_unreachable' if getattr(error, 'errno', None) in (errno.ENETUNREACH, errno.EHOSTUNREACH) else 'socket_error'
+        self.socket_error_counts[code] = self.socket_error_counts.get(code, 0) + 1
+
+    def error_received(self, error): self.socket_error(error)
 
     async def start(self, listen_host, ports):
         loop = asyncio.get_running_loop()
@@ -1543,25 +1558,30 @@ class Measurement(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, client):
         if self.closed or time.monotonic() >= self.deadline: return
-        number = sequence(data, self.id, self.key)
+        number = sequence(data, self.id, self.key, self.settings.get('packet_sizes'))
         if number is None or number in self.ingress: return
         self.ingress.add(number)
         self.clients[number] = client
         if self.upstream.get_write_buffer_size() >= 262144:
             self.local_drops += 1; return
         self.started[number] = time.monotonic()
-        self.upstream.sendto(data)
+        try: self.upstream.sendto(data)
+        except OSError as error:
+            self.socket_error(error); self.local_drops += 1; return
         self.forwarded.add(number)
 
     def reply(self, data):
         if self.closed or time.monotonic() >= self.deadline: return
-        number = sequence(data, self.id, self.key)
+        number = sequence(data, self.id, self.key, self.settings.get('packet_sizes'))
         if number is None or number not in self.forwarded or number in self.returned: return
         self.returned.add(number)
         self.rtts.append(round((time.monotonic() - self.started[number]) * 1000, 2))
+        self.rtt_samples.append({'sequence': number, 'milliseconds': self.rtts[-1]})
         if self.transport.get_write_buffer_size() >= 262144:
             self.local_drops += 1; return
-        self.transport.sendto(data, self.clients[number])
+        try: self.transport.sendto(data, self.clients[number])
+        except OSError as error:
+            self.socket_error(error); self.local_drops += 1; return
         self.egress.add(number)
 
     def close(self):
@@ -1578,15 +1598,19 @@ class Measurement(asyncio.DatagramProtocol):
             'received_sequences': sorted(self.ingress), 'forwarded_sequences': sorted(self.forwarded),
             'returned_sequences': sorted(self.returned), 'sent_sequences': sorted(self.egress),
             'local_drops': self.local_drops, 'socket_errors': self.socket_errors,
-            'upstream_rtt_ms': round(sum(self.rtts) / len(self.rtts), 2) if self.rtts else None}
+            'upstream_rtt_ms': round(sum(self.rtts) / len(self.rtts), 2) if self.rtts else None,
+            **({'packet_sizes': self.settings['packet_sizes'], 'rtt_samples': self.rtt_samples,
+                'socket_error_counts': dict(self.socket_error_counts)} if self.settings.get('packet_sizes') else {})}
 
 
 def settings_ttl(item): return max(0.1, item.deadline - time.monotonic())
 
 
 def validate_measurement(identity, body, own_ips):
-    if not re.fullmatch(r'[0-9a-f]{32}', identity) or not isinstance(body, dict) or set(body) != {'route_id', 'target_ip', 'target_port', 'key', 'ttl_seconds'}:
+    if not re.fullmatch(r'[0-9a-f]{32}', identity) or not isinstance(body, dict) or set(body) - {'packet_sizes'} != {'route_id', 'target_ip', 'target_port', 'key', 'ttl_seconds'}:
         raise ValueError('Invalid measurement')
+    if 'packet_sizes' in body and (body['packet_sizes'] != MEASUREMENT_SIZES or any(type(size) is not int for size in body['packet_sizes'])):
+        raise ValueError('Invalid measurement sizes')
     if not isinstance(body['target_ip'], str) or not isinstance(body['route_id'], str) or not isinstance(body['key'], str):
         raise ValueError('Invalid measurement field types')
     address = ipaddress.ip_address(body['target_ip'])
@@ -2060,7 +2084,7 @@ class Agent:
                     'listen_ports': {'min': PORT_MIN, 'max': PORT_MAX}, 'max_routes': MAX_ROUTES,
                     'addresses': read_inventory(self.config_dir, self.settings()),
                     'updates': self.update_status(),
-                    'capabilities': ['udp-measurement-v1', 'manual-update-v1', 'panel-update-source-v1', 'private-transport-v1', 'interval-diagnostics-v1', 'controller-binding-v1', 'authenticated-tcp-v1', 'activation-v1', 'source-restricted-routes-v1'],
+                    'capabilities': ['udp-measurement-v1', 'udp-measurement-v2', 'manual-update-v1', 'panel-update-source-v1', 'private-transport-v1', 'interval-diagnostics-v1', 'controller-binding-v1', 'authenticated-tcp-v1', 'activation-v1', 'source-restricted-routes-v1'],
                     'security': self.security.snapshot(self.configs()),
                     'limits': dict(self.limits),
                     'address_checks': self.address_checks(),

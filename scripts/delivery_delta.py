@@ -36,12 +36,17 @@ for name in ('agent.py','addresses.py','credentials.py','update.py'):
  else:
   operations=fields['DELTA_BASES'].get(digest)
   if operations is None:raise ValueError('Installed runtime is not a verified update base')
-  parts=[];size=0
+  relative=fields.get('DELTA_RELATIVE',False)
+  if type(relative)is not bool:raise ValueError('Invalid compact encoding')
+  parts=[];size=0;offset=0
   for item in operations:
    if isinstance(item,bytes):part=item
    else:
     start,length=item
-    if type(start)is not int or type(length)is not int or not 0<=start<=start+length<=len(original):raise ValueError('Invalid compact range')
+    if type(start)is not int or type(length)is not int:raise ValueError('Invalid compact range')
+    if relative:start+=offset
+    if not 0<=start<=start+length<=len(original):raise ValueError('Invalid compact range')
+    offset=start+length
     part=original[start:start+length]
    size+=len(part)
    if size>1024*1024:raise ValueError('Compact expansion exceeds runtime limit')
@@ -78,9 +83,18 @@ def carrier(name, target, bases, version):
         before = base[name]
         digest = hashlib.sha256(before).hexdigest()
         if digest in changes or before == target: continue
-        changes[digest] = byte_ranges(before, target)
+        # Relative copy positions keep repeated edits compact across supported
+        # bases. The signed installer also accepts previous absolute carriers.
+        operations, offset = [], 0
+        for item in byte_ranges(before, target):
+            if isinstance(item, bytes): operations.append(item)
+            else:
+                start, length = item
+                operations.append((start-offset, length))
+                offset = start+length
+        changes[digest] = operations
     return ("VERSION = "+repr(version)+"\nDELTA_TARGET_SHA256 = "+repr(hashlib.sha256(target).hexdigest())+
-            '\nDELTA_BASES = '+repr(changes)+'\n').encode()
+            '\nDELTA_RELATIVE = True\nDELTA_BASES = '+repr(changes)+'\n').encode()
 
 
 def byte_ranges(before, target):

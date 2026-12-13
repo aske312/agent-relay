@@ -69,6 +69,15 @@ class CompactDeliveryTests(unittest.TestCase):
         metadata=json.loads((self.compact/delta.NAMES[1]).read_text())
         self.assertEqual(metadata['canonical_digest'],delta.sha256(self.full/delta.NAMES[0]))
         self.assertEqual(metadata['digest'],delta.sha256(self.compact/delta.NAMES[0]))
+        # The new installer continues to decode legacy absolute-range carriers.
+        base = self.bases[0]
+        source, library = self.stage(base, 90)
+        for name in delta.PYTHON_FILES:
+            fields = {'DELTA_TARGET_SHA256': hashlib.sha256(self.original[name]).hexdigest(),
+                      'DELTA_BASES': {hashlib.sha256(base[name]).hexdigest(): delta.byte_ranges(base[name], self.original[name])}}
+            (source/name).write_text(''.join(key+' = '+repr(value)+'\n' for key,value in fields.items()))
+        delta.reconstruct(source, library)
+        for name in delta.PYTHON_FILES: self.assertEqual((source/name).read_bytes(), self.original[name])
 
     def test_unknown_or_modified_base_is_rejected_before_staged_or_installed_files_change(self):
         base=dict(self.bases[0]);base['update.py']+=b'\n# unexpected local change\n'
@@ -99,6 +108,10 @@ class CompactDeliveryTests(unittest.TestCase):
         (config/'config.json').write_text('{}');(config/'updates.json').write_text('{"enabled":true}')
         original_run=subprocess.run;installs=[]
         def run(command,**kwargs):
+            # Run the real compile check with this test interpreter on Windows,
+            # where python3 can resolve to the Microsoft Store placeholder.
+            if command[0]=='python3': command=[sys.executable,*command[1:]]
+            if command[:2]==['bash','-n']: command=[*command[:2],Path(command[2]).as_posix()]
             if command[0]=='bash' and Path(command[1]).name=='install.sh':
                 source=Path(command[1]).parent
                 code=(source/'install.sh').read_text(encoding='utf-8').split("<<'PY_COMPACT'\n",1)[1].split('\nPY_COMPACT',1)[0]
