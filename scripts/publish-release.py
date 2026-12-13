@@ -19,6 +19,10 @@ spec = importlib.util.spec_from_file_location('agent_test_source', ROOT/'protoco
 updates = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(updates)
 
+spec_policy = importlib.util.spec_from_file_location('release_version_policy', ROOT / 'scripts/release-version.py')
+release_policy = importlib.util.module_from_spec(spec_policy)
+spec_policy.loader.exec_module(release_policy)
+
 
 def digest(path):
     with Path(path).open('rb') as source:
@@ -133,8 +137,9 @@ def publish(github, plan, artifacts):
             versioned_release(github, plan, artifacts, Path(name))
         return
     existing=find_release(github,plan['tag'])
-    if not existing or existing.get('draft'):
-        if not plan['candidate_tag']: raise ValueError('Missing verified RC for production')
+    if (not existing or existing.get('draft')) and not plan['candidate_tag'] and not release_policy.direct_production_allowed(ROOT, plan['commit']):
+        raise ValueError('Missing verified RC for production')
+    if (not existing or existing.get('draft')) and plan['candidate_tag']:
         candidate_commit=subprocess.check_output(['git','rev-parse',plan['candidate_tag']+'^{commit}'],cwd=ROOT,text=True).strip()
         candidate_tree=subprocess.check_output(['git','rev-parse',plan['candidate_tag']+'^{tree}'],cwd=ROOT,text=True).strip()
         if candidate_tree!=plan['tree']: raise ValueError('Production differs from the verified candidate')

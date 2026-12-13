@@ -1,4 +1,4 @@
-"""Explicit app versions, immutable RC identities and exact-tree promotion."""
+"""Explicit versions, optional direct production and exact-tree RC promotion."""
 import argparse
 import ast
 import json
@@ -8,6 +8,14 @@ import re
 import subprocess
 
 STABLE = r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)'
+
+
+
+def direct_production_allowed(root, revision):
+    value = subprocess.run(['git', 'show', revision + ':release-policy.json'], cwd=root, capture_output=True)
+    if value.returncode:
+        return False
+    return json.loads(value.stdout).get('allow_direct_production') is True
 
 
 def release_plan(root: Path, revision='HEAD', channel='test'):
@@ -43,7 +51,7 @@ def release_plan(root: Path, revision='HEAD', channel='test'):
     matching = sorted((number, tag) for number, tag in candidates
                       if git('rev-parse', tag + '^{tree}') == tree)
     if channel == 'production':
-        if stable_tag not in tags and not matching:
+        if stable_tag not in tags and not matching and not direct_production_allowed(root, commit):
             raise ValueError('Production requires a tested RC with exactly the same application tree')
         selected = stable_tag
         candidate = matching[-1][1] if matching else ''

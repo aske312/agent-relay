@@ -138,6 +138,19 @@ class ReleasePipelineTests(unittest.TestCase):
         (self.root/'change').write_text('next candidate');self.commit()
         self.assertEqual(planner.release_plan(self.root)['release_version'],'v1.6.11-rc.2')
 
+    def test_explicit_direct_policy_publishes_stable_without_a_separate_rc(self):
+        (self.root/'release-policy.json').write_text(json.dumps({'allow_direct_production': True}))
+        with self.assertRaisesRegex(ValueError,'tested RC'):
+            planner.release_plan(self.root,channel='production')
+        self.commit()
+        plan=planner.release_plan(self.root,channel='production')
+        self.assertEqual(plan['candidate_tag'],'')
+        builder.build_release(self.root,self.output,plan)
+        with patch.object(publisher,'ROOT',self.root):
+            publisher.publish(self.github,plan,self.output)
+        self.assertFalse(self.github.releases[plan['tag']]['draft'])
+        self.assertFalse(self.github.releases[plan['tag']]['prerelease'])
+
     def test_production_requires_same_tested_tree_and_explicit_version_bump(self):
         with self.assertRaisesRegex(ValueError,'tested RC'): planner.release_plan(self.root,channel='production')
         self.git('tag',self.plan['tag']);self.commit()
