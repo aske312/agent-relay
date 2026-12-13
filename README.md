@@ -8,7 +8,7 @@ Independent service · Signed updates · Panel integration
 
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white) ![Platform](https://img.shields.io/badge/Platform-Linux-333333?style=flat-square&logo=linux&logoColor=white) ![Service](https://img.shields.io/badge/Service-systemd-6B7280?style=flat-square) [![License](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
 
-[English](#en) · [Русский](#ru) · [📚 Documentation](docs/README.md) · [📦 Releases](https://github.com/aske312/agent-relay/releases) · [1.7.4](protocol-images/relay-agent/manifest.json)
+[English](#en) · [Русский](#ru) · [📚 Documentation](docs/README.md) · [📦 Releases](https://github.com/aske312/agent-relay/releases) · [1.7.5](protocol-images/relay-agent/manifest.json)
 
 </div>
 
