@@ -38,7 +38,7 @@ class CompactDeliveryTests(unittest.TestCase):
 
     def test_invalid_byte_ranges_and_expansion_never_change_staged_or_installed_files(self):
         base = self.bases[0]
-        for index, operations in enumerate(([(len(base['agent.py']), 1)], [(-1, 10)], [(0, len(base['agent.py']))]*100)):
+        for index, operations in enumerate(([(len(base['agent.py']), 1)], [(-1, 10)], [(0, len(base['agent.py']))]*100, [-1], [10**9])):
             source, library = self.stage(base, 200+index)
             path = source/'agent.py'
             fields = {node.targets[0].id: ast.literal_eval(node.value) for node in ast.parse(path.read_text()).body}

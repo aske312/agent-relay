@@ -40,7 +40,11 @@ for name in ('agent.py','addresses.py','credentials.py','update.py'):
   if type(relative)is not bool:raise ValueError('Invalid compact encoding')
   parts=[];size=0;offset=0
   for item in operations:
-   if isinstance(item,bytes):part=item
+   if type(item)is int:
+    pool=fields.get('DELTA_LITERALS',[])
+    if type(pool)is not list or not 0<=item<len(pool) or type(pool[item])is not bytes:raise ValueError('Invalid compact literal')
+    part=pool[item]
+   elif isinstance(item,bytes):part=item
    else:
     start,length=item
     if type(start)is not int or type(length)is not int:raise ValueError('Invalid compact range')
@@ -67,10 +71,10 @@ def load_bases(root):
         bases.append({name:base64.b64decode(value[name], validate=True) for name in PYTHON_FILES})
     tags = subprocess.check_output(['git', 'tag', '--list', 'agent-v*'], cwd=root, text=True).splitlines()
     for tag in tags:
-        if not re.fullmatch(r'agent-v\d+\.\d+\.\d+', tag): continue
+        if not re.fullmatch(r'agent-v\d+\.\d+\.\d+(?:-rc\.[1-9]\d*)?', tag): continue
         # Controller delivery was introduced in 1.7; earlier standalone clients
         # continue to consume canonical full archives through the repository API.
-        if tuple(map(int,tag.removeprefix('agent-v').split('.'))) < (1,7,0): continue
+        if tuple(map(int,tag.removeprefix('agent-v').split('-rc.',1)[0].split('.'))) < (1,7,0): continue
         bases.append({name:subprocess.check_output(['git','show',tag+':protocol-images/relay-agent/'+name],cwd=root)
                       for name in PYTHON_FILES})
     if not bases: raise ValueError('No verified delivery bases')
@@ -79,6 +83,7 @@ def load_bases(root):
 
 def carrier(name, target, bases, version):
     changes = {}
+    literals, indices = [], {}
     for base in bases:
         before = base[name]
         digest = hashlib.sha256(before).hexdigest()
@@ -87,14 +92,22 @@ def carrier(name, target, bases, version):
         # bases. The signed installer also accepts previous absolute carriers.
         operations, offset = [], 0
         for item in byte_ranges(before, target):
-            if isinstance(item, bytes): operations.append(item)
+            if isinstance(item, bytes):
+                if item not in indices:
+                    indices[item] = len(literals)
+                    literals.append(item)
+                operations.append(indices[item])
             else:
                 start, length = item
                 operations.append((start-offset, length))
                 offset = start+length
         changes[digest] = operations
+    # Store repeated source additions once, outside the gzip window shared by
+    # many supported bases. Containers remain inert Python literal assignments.
+    operation = lambda value: repr(value) if type(value) is int else '('+str(value[0])+','+str(value[1])+')'
+    encoded = '{'+','.join(repr(key)+':['+','.join(map(operation, values))+']' for key, values in changes.items())+'}'
     return ("VERSION = "+repr(version)+"\nDELTA_TARGET_SHA256 = "+repr(hashlib.sha256(target).hexdigest())+
-            '\nDELTA_RELATIVE = True\nDELTA_BASES = '+repr(changes)+'\n').encode()
+            '\nDELTA_RELATIVE = True\nDELTA_LITERALS = '+repr(literals)+'\nDELTA_BASES = '+encoded+'\n').encode()
 
 
 def byte_ranges(before, target):
