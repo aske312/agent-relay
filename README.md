@@ -33,7 +33,7 @@ API and a compatible panel. See [updates and channels](docs/UPDATES.md).
 
 ### 🚀 Install
 
-Run inside an authenticated clone.
+Run inside a cloned repository.
 
 ```bash
 sudo bash install.sh --public-ip PUBLIC_IPV4
@@ -100,7 +100,7 @@ Python 3.11+, systemd, публичный IPv4 и root.
 
 ### 🚀 Установка
 
-Выполните в авторизованно клонированном репозитории.
+Выполните в клонированном репозитории.
 
 ```bash
 sudo bash install.sh --public-ip PUBLIC_IPV4
