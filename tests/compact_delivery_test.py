@@ -2,6 +2,7 @@ import hashlib
 import ast
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -91,7 +92,9 @@ class CompactDeliveryTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('openssl') and shutil.which('bash'),'OpenSSL and bash required')
     def test_existing_bridge_worker_accepts_compact_package_and_reconstructs_full_verified_code(self):
         import base64,gzip
-        base=json.loads(gzip.decompress((ROOT/'tests/fixtures/update-bases/bridge-1.6.9.json.gz').read_bytes()))
+        external=os.environ.get('RELAY_UPDATE_BASES_DIR')
+        base=json.loads((Path(external)/'bridge-1.6.9.json').read_bytes() if external else
+                        gzip.decompress((ROOT/'tests/fixtures/update-bases/bridge-1.6.9.json.gz').read_bytes()))
         base={key:base64.b64decode(value) for key,value in base.items()}
         library=self.folder/'old-worker';library.mkdir()
         for key,body in base.items():(library/key).write_bytes(body)

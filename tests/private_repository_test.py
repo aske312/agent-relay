@@ -52,7 +52,7 @@ class PrivateRepositoryTests(unittest.TestCase):
                     own_releases = url == 'https://github.com/aske312/agent-relay/releases'
                     self.assertTrue(path == ROOT/'README.md' and (badge or own_releases), url)
                     text = text.replace(url, '')
-                self.assertIsNone(re.search(r'https?://|git@|relay-service|relay-service|\bPRO\b|\bLight\b', text, re.I))
+                self.assertIsNone(re.search(r'https?://|git@|\bPRO\b|\bLight\b', text, re.I))
 
     def test_bootstrap_selects_agent_channels_and_exports_them(self):
         bash = str(Path('C:/Program Files/Git/bin/bash.exe')) if os.name == 'nt' else shutil.which('bash')

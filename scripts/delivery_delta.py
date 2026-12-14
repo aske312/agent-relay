@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -66,8 +67,13 @@ for name,result in rebuilt.items():
 
 def load_bases(root):
     bases = []
-    for path in sorted((root/'tests/fixtures/update-bases').glob('*.json.gz')):
-        value = json.loads(gzip.decompress(path.read_bytes()))
+    external = os.environ.get('RELAY_UPDATE_BASES_DIR')
+    folder = Path(external) if external else root/'tests/fixtures/update-bases'
+    paths = sorted(folder.glob('*.json' if external else '*.json.gz'))
+    if not paths: raise ValueError('Verified compatibility base inventory is missing')
+    for path in paths:
+        value = json.loads(path.read_bytes() if external else gzip.decompress(path.read_bytes()))
+        if set(value) != set(PYTHON_FILES): raise ValueError('Invalid compatibility base inventory')
         bases.append({name:base64.b64decode(value[name], validate=True) for name in PYTHON_FILES})
     tags = subprocess.check_output(['git', 'tag', '--list', 'agent-v*'], cwd=root, text=True).splitlines()
     for tag in tags:

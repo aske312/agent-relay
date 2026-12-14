@@ -291,7 +291,7 @@ PY_CHANNEL
 python3 "${LIB}/addresses.py" "${ROOT}"
 cat >/etc/systemd/system/vps-control-relay-agent.service <<'EOF'
 [Unit]
-Description=relay.example Relay Agent
+Description=Relay Agent
 After=network-online.target
 Wants=network-online.target
 [Service]

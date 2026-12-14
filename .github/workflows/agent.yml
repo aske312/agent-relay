@@ -3,7 +3,7 @@ name: Verify standalone Agent installer
   workflow_dispatch:
     inputs:
       expected_commit:
-        description: Exact checked source commit; supplied by workspace release coordinator
+        description: Exact checked source commit; supplied by local release coordinator
         type: string
         required: true
       runner_label:
@@ -11,7 +11,7 @@ name: Verify standalone Agent installer
         type: string
         required: true
       coordinator_commit:
-        description: Verified workspace coordinator commit
+        description: Verified local coordinator commit
         type: string
         required: true
 permissions:
