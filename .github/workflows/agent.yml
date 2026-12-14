@@ -111,7 +111,7 @@ jobs:
         python3 tests/compact_delivery_test.py
         python3 tests/delivery_publication_test.py
         python3 tests/private_repository_test.py
-        python3 scripts/audit-migration.py --check
+        python3 scripts/verify-compatibility.py --check
         python3 tests/release_pipeline_test.py
     - name: Install twice in isolated namespaces without a panel
       run: |
