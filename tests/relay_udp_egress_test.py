@@ -360,7 +360,9 @@ class EgressTests(unittest.IsolatedAsyncioTestCase):
             for number in range(40):
                 self.assertTrue(protocol.writer.send(number.to_bytes(4, 'big') + bytes(1196)))
             self.assertGreater(transport.get_write_buffer_size(), 0)
-            self.assertLessEqual(transport.get_write_buffer_size(), 1200)
+            # Python 3.13 also accounts for the eight-byte datagram header.
+            self.assertEqual(len(transport._buffer), 1)
+            self.assertLessEqual(transport.get_write_buffer_size(), 1208)
             self.assertGreater(route.udp_write_bytes, 0)
             received = []
             for _ in range(40):

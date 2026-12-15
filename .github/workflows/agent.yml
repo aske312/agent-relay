@@ -56,7 +56,6 @@ jobs:
         python tests/relay_diagnostics_test.py
         python tests/relay_udp_egress_test.py
         python tests/relay_activation_test.py
-        python tests/relay_udp_egress_test.py
   unsupported-python:
     name: Reject unsupported Python before installation
     runs-on:
@@ -107,7 +106,6 @@ jobs:
         python3 tests/relay_agent_test.py
         python3 tests/relay_udp_egress_test.py
         python3 tests/relay_diagnostics_test.py
-        python3 tests/relay_udp_egress_test.py
         python3 tests/relay_security_test.py
         python3 tests/relay_chain_security_test.py
         python3 tests/relay_activation_test.py
