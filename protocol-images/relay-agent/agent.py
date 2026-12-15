@@ -203,7 +203,7 @@ async def connect_request(reader, writer, config):
         raise SecurityError('TCP ingress authentication or destination rejected') from None
 
 
-VERSION = '1.7.7'
+VERSION = '1.7.8'
 
 
 def display_version():
@@ -1133,6 +1133,29 @@ UDP_WRITE_OVERHEAD = 1024
 UDP_WRITE_SECONDS = .1
 
 
+def fix_datagram_accounting(transport):
+    """Repair CPython gh-135444 on this Agent-owned selector UDP transport.
+
+    A drained transport can retain header bytes in its reported buffer size,
+    preventing resume_writing forever. Only clear that accounting after the
+    actual packet deque is empty. Fixed runtimes and other transports keep
+    their existing behavior; the Python installation is never modified.
+    """
+    original = getattr(transport, '_sendto_ready', None)
+    if (getattr(transport, '_relay_datagram_accounting', False)
+            or not callable(original) or not isinstance(getattr(transport, '_buffer', None), deque)):
+        return
+
+    def ready():
+        original()
+        if not transport.is_closing() and not transport._buffer and transport.get_write_buffer_size():
+            transport._buffer_size = 0
+            transport._maybe_resume_protocol()
+
+    transport._sendto_ready = ready
+    transport._relay_datagram_accounting = True
+
+
 class UDPWriteQueue:
     """Bound waiting memory and age; alternate peers on a shared UDP socket.
 
@@ -1149,6 +1172,7 @@ class UDPWriteQueue:
         self.timer = self.continuation = None
         self.next_expiry = None
         self.closed = self.draining = False
+        fix_datagram_accounting(transport)
         transport.set_write_buffer_limits(high=0, low=0)
 
     def release(self, cost):

@@ -1,5 +1,6 @@
 """Deterministic send congestion, independent of host bandwidth or socket buffers."""
 import asyncio
+from collections import deque
 import json
 import socket
 import sys
@@ -31,6 +32,46 @@ class SocketTransport:
             self.buffer = len(data)
 
 
+class HeaderDriftTransport(SocketTransport):
+    """CPython 3.13.5 retains header accounting after the actual queue drains."""
+    def __init__(self, *, corrected=False):
+        super().__init__()
+        self.buffer = 0
+        self._buffer = deque()
+        self.blocked = True
+        self.corrected = corrected
+        self.protocol = None
+        self.resumes = 0
+
+    def is_closing(self): return False
+
+    def sendto(self, data, *address):
+        if self.blocked:
+            self._buffer.append((data, address))
+            self.buffer += len(data) + 8
+        else:
+            self.writes.append((data, address))
+
+    def _sendto_ready(self):
+        if self.blocked: return
+        while self._buffer:
+            data, address = self._buffer.popleft()
+            self.buffer -= len(data) + (8 if self.corrected else 0)
+            self.writes.append((data, address))
+        self._maybe_resume_protocol()
+
+    def _maybe_resume_protocol(self):
+        if self.buffer == 0:
+            self.resumes += 1
+            self.protocol.resume()
+
+    @property
+    def _buffer_size(self): return self.buffer
+
+    @_buffer_size.setter
+    def _buffer_size(self, value): self.buffer = value
+
+
 class EgressTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.route = relay.RelayRoute({'id': 'test', 'transport': 'udp'})
@@ -43,6 +84,26 @@ class EgressTests(unittest.IsolatedAsyncioTestCase):
         self.sender.close()
         self.assertEqual(self.route.udp_write_bytes, 0)
         self.assertEqual(self.route.session_budget.memory_used, 0)
+
+    async def test_python_313_header_drift_cannot_stall_waiting_replies(self):
+        for corrected in (False, True):
+            with self.subTest(corrected_runtime=corrected):
+                transport = HeaderDriftTransport(corrected=corrected)
+                sender = relay.UDPWriteQueue(self.route, transport, 'to_client')
+                transport.protocol = sender
+                try:
+                    sender.send(b'first', ('127.0.0.1', 1))
+                    sender.send(b'second', ('127.0.0.1', 2))
+                    transport._sendto_ready()  # A still-blocked queue must not be discarded.
+                    self.assertTrue(transport._buffer)
+                    self.assertGreater(self.route.udp_write_bytes, 0)
+                    transport.blocked = False
+                    transport._sendto_ready()
+                    self.assertEqual([data for data, _ in transport.writes], [b'first', b'second'])
+                    self.assertEqual(transport.get_write_buffer_size(), 0)
+                    self.assertEqual(self.route.udp_write_bytes, 0)
+                    self.assertEqual(transport.resumes, 1)
+                finally: sender.close()
 
     async def test_one_busy_client_cannot_consume_the_route_queue(self):
         for _ in range(100):
