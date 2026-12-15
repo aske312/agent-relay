@@ -1,5 +1,6 @@
 """Exercise signed controller updates and fail closed before root installation."""
 import base64
+import gzip
 from contextlib import ExitStack
 import hashlib
 import importlib.util
@@ -12,6 +13,8 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch, MagicMock
+import os
+from delivery_http import controller
 
 SOURCE = Path(__file__).resolve().parents[1]/'protocol-images/relay-agent'
 spec = importlib.util.spec_from_file_location('panel_updates', SOURCE/'update.py')
@@ -140,6 +143,54 @@ class PanelDeliveryTests(unittest.TestCase):
 
 
 class RangeDeliveryTests(unittest.TestCase):
+    def readers(self):
+        yield updates
+        external = os.environ.get('RELAY_UPDATE_BASES_DIR')
+        folder = Path(external) if external else SOURCE.parents[1]/'tests/fixtures/update-bases'
+        seen = {hashlib.sha256((SOURCE/'update.py').read_bytes()).hexdigest()}
+        for path in sorted(folder.glob('*.json' if external else '*.json.gz')):
+            value = json.loads(path.read_bytes() if external else gzip.decompress(path.read_bytes()))
+            body = base64.b64decode(value['update.py'])
+            digest = hashlib.sha256(body).hexdigest()
+            if digest in seen: continue
+            seen.add(digest)
+            with tempfile.TemporaryDirectory() as name:
+                source = Path(name)/'update.py'; source.write_bytes(body)
+                spec = importlib.util.spec_from_file_location('legacy_reader_'+digest, source)
+                worker = importlib.util.module_from_spec(spec); spec.loader.exec_module(worker)
+                yield worker
+
+    def test_real_http_large_archives_work_with_current_and_legacy_full_and_range_readers(self):
+        data = hashlib.shake_256(b'bounded controller download').digest(65536+53)
+        digest = 'sha256:'+hashlib.sha256(data).hexdigest()
+        for reader in self.readers():
+            ranged = hasattr(reader, 'panel_archive')
+            with self.subTest(reader=reader.__name__), controller(data, truncate_once=ranged) as (source, requests):
+                if ranged:
+                    result = reader.panel_archive(source, 'stable', digest)
+                    self.assertEqual(requests[:2], ['bytes=0-8191', 'bytes=0-8191'])
+                    for header in requests:
+                        start, end = map(int, header.removeprefix('bytes=').split('-'))
+                        self.assertLessEqual(end-start+1, 8192)
+                else:
+                    result = reader.panel_fetch(source, 'stable', digest[7:]+'.tar.gz', 5*1024*1024)
+                    self.assertEqual(requests, [None])
+                self.assertEqual(result, data)
+
+    def test_real_http_corruption_rejected_by_legacy_range_readers(self):
+        data = bytes(range(256))*100
+        digest = 'sha256:'+hashlib.sha256(data).hexdigest()
+        for reader in self.readers():
+            if not hasattr(reader, 'panel_archive'): continue
+            with self.subTest(reader=reader.__name__), controller(data, corrupt=True) as (source, _):
+                with self.assertRaisesRegex(ValueError, 'checksum'):
+                    reader.panel_archive(source, 'stable', digest)
+
+    def test_metadata_keeps_its_separate_16_kib_limit(self):
+        with controller(b'archive', b' '*(16384+1)) as (source, _):
+            with self.assertRaisesRegex(ValueError, 'size limit'):
+                updates.panel_release(source, 'stable')
+
     def test_large_archive_download_uses_small_independent_ranges_and_validates_final_digest(self):
         data=bytes(range(256))*200
         digest='sha256:'+hashlib.sha256(data).hexdigest()

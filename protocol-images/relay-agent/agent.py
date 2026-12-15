@@ -203,7 +203,7 @@ async def connect_request(reader, writer, config):
         raise SecurityError('TCP ingress authentication or destination rejected') from None
 
 
-VERSION = '1.7.6'
+VERSION = '1.7.7'
 
 
 def display_version():
@@ -580,6 +580,66 @@ def diagnostic_memory(child_pids=(), proc=Path('/proc'), cgroups=Path('/sys/fs/c
     return result
 
 
+def udp_receive_snapshot(records, proc=Path('/proc/net'), stat=os.fstat):
+    """Worker-only procfs read. Retain counts for selected sockets, never peers."""
+    def inode(sock):
+        try: return stat(sock.fileno()).st_ino
+        except (AttributeError, OSError, TypeError, ValueError): return None
+    selected = [(inode(listener), total, [inode(sock) for sock in upstream])
+                for listener, total, upstream in records]
+    wanted = {value for listener, _, upstream in selected for value in [listener, *upstream] if value}
+    drops, scanned = {}, 0
+    for name in ('udp', 'udp6'):
+        try:
+            with (proc/name).open() as stream:
+                next(stream, None)
+                for line in stream:
+                    scanned += 1
+                    if scanned > 8192: break
+                    fields = line.split()
+                    try:
+                        if len(fields) < 13: continue
+                        identity, count = int(fields[9]), int(fields[-1])
+                        if identity in wanted and count >= 0: drops[identity] = count
+                    except ValueError: continue
+        except OSError: pass
+        if scanned > 8192: break
+    at = time.time()
+    result = []
+    for listener, total, upstream in selected:
+        observed = [drops[value] for value in upstream if value in drops]
+        listener_count = drops.get(listener)
+        result.append({'available': listener_count is not None or bool(observed), 'checked_at': at,
+                       'scope': 'socket_lifetime', 'listener_dropped_packets': listener_count,
+                       'upstream_dropped_packets': sum(observed) if len(observed) == total else None,
+                       'sampled_upstream_dropped_packets': sum(observed) if observed or total == 0 else None,
+                       'upstream_sockets_observed': len(observed), 'upstream_sockets_total': total,
+                       'complete': listener_count is not None and len(observed) == total})
+    return result
+
+
+async def observe_udp_receives(routes, proc=Path('/proc/net')):
+    routes = [route for route in routes[:64] if route.config.get('transport') == 'udp' and not route.closed]
+    if not routes: return
+    upstream = [[] for _ in routes]
+    iterators = [iter(route.sessions.values()) for route in routes]
+    # Observe all listeners first, then share remaining slots between routes.
+    remaining = 128 - len(routes)
+    while remaining and iterators:
+        active = False
+        for index, iterator in enumerate(iterators):
+            session = next(iterator, None)
+            if session is not None:
+                upstream[index].append(session.receive_socket)
+                remaining -= 1; active = True
+                if not remaining: break
+        if not active: break
+    records = [(route.receive_socket, len(route.sessions), sockets) for route, sockets in zip(routes, upstream)]
+    observations = await asyncio.to_thread(udp_receive_snapshot, records, proc)
+    for route, observation in zip(routes, observations):
+        if not route.closed: route.udp_receive_observation = observation
+
+
 class RelayDiagnostics:
     """Sample every five seconds; aggregate failures and rate-limit event writes."""
     def __init__(self, state_dir, *, clock=time.monotonic, sample=diagnostic_memory, log=None):
@@ -612,6 +672,7 @@ class RelayDiagnostics:
         children = [p.pid for p in agent.private_transport.processes.values() if p.returncode is None]
         self.metrics = self.sample(children)
         routes = list(agent.routes.values())
+        await observe_udp_receives(routes)
         self.metrics.update(routes=len(routes), http_connections=agent.http_connections,
                             tasks=len(asyncio.all_tasks()), tcp_sessions=sum(len(r.slots) for r in routes if r.config['transport']=='tcp'),
                             udp_sessions=sum(len(r.slots) for r in routes if r.config['transport']=='udp'),
@@ -1065,6 +1126,167 @@ def validate_route(route_id, body, own_ips=()):
     return {'id': route_id, **body, 'target_ip': str(address)}
 
 
+UDP_WRITE_LIMIT = 262144
+UDP_WRITE_PEER_LIMIT = 65536
+# Include small-packet objects and even a one-packet peer deque in admission.
+UDP_WRITE_OVERHEAD = 1024
+UDP_WRITE_SECONDS = .1
+
+
+class UDPWriteQueue:
+    """Bound waiting memory and age; alternate peers on a shared UDP socket.
+
+    Let asyncio retain at most one submitted datagram while its socket blocks.
+    Keep the remaining packets here, where they can expire and be accounted.
+    This is overload isolation, not a bandwidth or delivery guarantee.
+    """
+    def __init__(self, route, transport, direction, sent=None, clock=time.monotonic):
+        self.route, self.transport, self.direction = route, transport, direction
+        self.sent, self.clock = sent, clock
+        self.queues, self.sizes, self.ready = {}, {}, deque()
+        self.inflight = 0
+        self.prepaid = False
+        self.timer = self.continuation = None
+        self.next_expiry = None
+        self.closed = self.draining = False
+        transport.set_write_buffer_limits(high=0, low=0)
+
+    def release(self, cost):
+        self.route.udp_write_bytes -= cost
+        self.route.session_budget.memory_used -= cost
+
+    def drop(self, *, expired=False, memory=False):
+        self.route.failure('udp_buffer_full', dropped=True)
+        self.route.udp_write_drops[self.direction] += 1
+        self.route.udp_write_expired += int(expired)
+        self.route.udp_write_memory_drops += int(memory)
+
+    def send(self, data, peer=None):
+        if self.closed or self.route.closed: return False
+        cost = len(data) + UDP_WRITE_OVERHEAD
+        if (self.route.udp_write_reserve and not self.route.udp_write_loan
+                and not self.queues and not self.inflight and not self.transport.get_write_buffer_size()
+                and len(data) <= UDP_WRITE_PEER_LIMIT and self.route.udp_write_bytes + cost <= UDP_WRITE_LIMIT):
+            self.route.udp_write_loan = True
+            self.write(data, peer, cost, prepaid=True)
+            return True
+        if self.next_expiry is not None: self.expire()
+        if (self.sizes.get(peer, 0) + len(data) > UDP_WRITE_PEER_LIMIT
+                or self.route.udp_write_bytes + cost > UDP_WRITE_LIMIT):
+            self.drop(); return False
+        pool = self.route.session_budget
+        if (pool.memory_limit is not None and pool.memory_used + cost + getattr(pool.udp_buffers, 'used', 0) > pool.memory_limit
+                or not pool.pressure.fits(cost)):
+            self.drop(memory=True); return False
+        pool.pressure.charge(cost)
+        pool.memory_used += cost
+        self.route.udp_write_bytes += cost
+        self.route.udp_write_peak = max(self.route.udp_write_peak, self.route.udp_write_bytes)
+        if not self.queues and not self.inflight and not self.transport.get_write_buffer_size():
+            self.write(data, peer, cost)
+            return True
+        if peer not in self.queues:
+            self.queues[peer] = deque(); self.ready.append(peer)
+        at = self.clock()
+        self.queues[peer].append((data, at, cost))
+        if self.next_expiry is None: self.next_expiry = at + UDP_WRITE_SECONDS
+        self.sizes[peer] = self.sizes.get(peer, 0) + len(data)
+        self.flush()
+        return True
+
+    def write(self, data, peer, cost, *, prepaid=False):
+        accepted = False
+        try:
+            self.transport.sendto(data, peer) if peer is not None else self.transport.sendto(data)
+            accepted = True
+        except OSError as error:
+            self.route.socket_error(error, self.direction)
+        finally:
+            if self.transport.get_write_buffer_size():
+                self.inflight += cost
+                if prepaid:
+                    self.prepaid = True
+                    self.route.udp_write_bytes += cost
+                    self.route.udp_write_peak = max(self.route.udp_write_peak, self.route.udp_write_bytes)
+            elif prepaid: self.route.udp_write_loan = False
+            else: self.release(cost)
+        if accepted and self.sent: self.sent(data, peer)
+
+    def expire(self):
+        now = self.clock()
+        if self.next_expiry is None or now < self.next_expiry: return
+        for peer, queue in list(self.queues.items()):
+            while queue and now - queue[0][1] >= UDP_WRITE_SECONDS:
+                data, _, cost = queue.popleft()
+                self.sizes[peer] -= len(data)
+                self.release(cost); self.drop(expired=True)
+            if not queue:
+                del self.queues[peer]; del self.sizes[peer]
+        self.ready = deque(peer for peer in self.ready if peer in self.queues)
+        self.next_expiry = min((queue[0][1] + UDP_WRITE_SECONDS for queue in self.queues.values()), default=None)
+
+    def resume(self):
+        if self.closed: return
+        # A spurious callback must not uncharge a still retained datagram.
+        if self.transport.get_write_buffer_size(): return
+        self.release_inflight()
+        self.flush()
+
+    def release_inflight(self):
+        if self.prepaid:
+            self.route.udp_write_bytes -= self.inflight
+            self.route.udp_write_loan = self.prepaid = False
+        else: self.release(self.inflight)
+        self.inflight = 0
+
+    def flush(self):
+        if self.closed or self.draining: return
+        self.draining = True
+        try:
+            self.expire()
+            count = 0
+            while self.ready and not self.transport.get_write_buffer_size() and count < 32:
+                peer = self.ready.popleft(); queue = self.queues[peer]
+                data, _, cost = queue.popleft(); self.sizes[peer] -= len(data)
+                if queue: self.ready.append(peer)
+                else: del self.queues[peer]; del self.sizes[peer]
+                self.write(data, peer, cost)
+                count += 1
+            if self.ready:
+                loop = asyncio.get_running_loop()
+                if not self.transport.get_write_buffer_size():
+                    if self.continuation is None: self.continuation = loop.call_soon(self.continue_flush)
+                elif self.timer is None:
+                    self.timer = loop.call_later(max(0, self.next_expiry - self.clock()), self.expire_flush)
+            else:
+                self.next_expiry = None
+                if self.timer: self.timer.cancel(); self.timer = None
+        finally:
+            self.draining = False
+
+    def continue_flush(self):
+        self.continuation = None
+        self.flush()
+
+    def expire_flush(self):
+        self.timer = None
+        self.flush()
+
+    def discard(self, peer):
+        for _, _, cost in self.queues.pop(peer, ()):
+            self.release(cost)
+        self.sizes.pop(peer, None)
+        self.ready = deque(item for item in self.ready if item != peer)
+
+    def close(self):
+        if self.closed: return
+        self.closed = True
+        if self.timer: self.timer.cancel()
+        if self.continuation: self.continuation.cancel()
+        for peer in list(self.queues): self.discard(peer)
+        self.release_inflight()
+
+
 class UpstreamUDP(asyncio.DatagramProtocol):
     def __init__(self, route, client, slot=None):
         self.route, self.client, self.transport = route, client, None
@@ -1074,6 +1296,7 @@ class UpstreamUDP(asyncio.DatagramProtocol):
         self.receive_socket = None
         self.buffer_error = None
         self.closed_future = None
+        self.writer = None
 
     def release_buffer(self):
         self.route.buffer_budget.release(self.receive_socket)
@@ -1084,6 +1307,9 @@ class UpstreamUDP(asyncio.DatagramProtocol):
         return self.route.buffer_budget.allocated(self.receive_socket)
 
     def connection_lost(self, _exc):
+        if self.writer: self.writer.close()
+        if self.route.writer and self.route.sessions.get(self.client) is self:
+            self.route.writer.discard(self.client)
         self.release_buffer()
         if self.slot: self.slot.release()
         if self.route.sessions.get(self.client) is self:
@@ -1093,6 +1319,7 @@ class UpstreamUDP(asyncio.DatagramProtocol):
 
     def connection_made(self, transport):
         self.transport = transport
+        self.writer = UDPWriteQueue(self.route, transport, 'to_upstream', self.packet_sent)
         self.closed_future = asyncio.get_running_loop().create_future()
         try:
             self.receive_socket = transport.get_extra_info('socket')
@@ -1104,16 +1331,22 @@ class UpstreamUDP(asyncio.DatagramProtocol):
     def datagram_received(self, data, _addr):
         self.touched = time.monotonic()
         self.awaiting_since = None
-        if not self.route.closed and self.route.transport.get_write_buffer_size() < 262144:
-            self.route.transport.sendto(data, self.client)
-            self.route.received += len(data)
-            if self.slot: self.slot.received += len(data)
-            self.route.packet_received()
-        elif not self.route.closed:
-            self.route.failure('udp_buffer_full', dropped=True)
+        if not self.route.closed: self.route.writer.send(data, self.client)
+
+    def packet_sent(self, data, _peer):
+        self.route.sent += len(data)
+        if self.slot: self.slot.sent += len(data)
+        self.route.sent_packets += 1
+        self.route.last_sent_at = int(time.time())
+        if self.awaiting_since is None: self.awaiting_since = time.monotonic()
+
+    def pause_writing(self): pass
+
+    def resume_writing(self):
+        if self.writer: self.writer.resume()
 
     def error_received(self, exc):
-        self.route.failure(udp_error(exc, 'udp_upstream_error'))
+        self.route.socket_error(exc, 'to_upstream')
 
 
 class RelayRoute(asyncio.DatagramProtocol):
@@ -1143,6 +1376,15 @@ class RelayRoute(asyncio.DatagramProtocol):
         self.buffer_budget = buffer_budget or UDP_BUFFERS
         self.receive_socket = None
         self.closed_future = None
+        self.writer = None
+        self.udp_write_bytes = self.udp_write_peak = 0
+        self.udp_write_reserve = 0
+        self.udp_write_loan = False
+        self.udp_write_drops = {'to_client': 0, 'to_upstream': 0}
+        self.udp_write_expired = self.udp_write_memory_drops = 0
+        self.udp_write_errors = {'to_client': 0, 'to_upstream': 0}
+        self.udp_socket_errors = {}
+        self.udp_receive_observation = {'available': False, 'checked_at': None, 'complete': False}
 
     def failure(self, code, *, dropped=False):
         self.reset_statistics_if_due()
@@ -1163,12 +1405,36 @@ class RelayRoute(asyncio.DatagramProtocol):
             self.last_error = self.last_error_at = None
             self.last_reset = time.monotonic()
             self.statistics_since = int(time.time())
+            self.udp_write_peak = self.udp_write_bytes
+            self.udp_write_drops = {'to_client': 0, 'to_upstream': 0}
+            self.udp_write_expired = self.udp_write_memory_drops = 0
+            self.udp_write_errors = {'to_client': 0, 'to_upstream': 0}
+            self.udp_socket_errors = {}
 
     def session_cost(self):
         if self.config.get('transport') == 'udp': return 65536
         # Reserve native SSL buffers while the peer remains unauthenticated.
         # Established streams return to the shared TCP budget after admission.
         return 2*1048576 if self.config.get('auth') else 512*1024
+
+    def reserve_udp_write(self):
+        """One shared maximum datagram: no per-packet memory probe when writable.
+
+        Under pressure keep the per-packet admission path instead. The reserve
+        is never a reason to reject a smaller packet or evict an active session.
+        """
+        if self.udp_write_reserve: return True
+        pool = self.session_budget
+        cost = UDP_WRITE_PEER_LIMIT + UDP_WRITE_OVERHEAD
+        if (pool.memory_limit is not None and pool.memory_used + cost + getattr(pool.udp_buffers, 'used', 0) > pool.memory_limit
+                or not pool.pressure.fits(cost)): return False
+        pool.pressure.charge(cost); pool.memory_used += cost
+        self.udp_write_reserve = cost
+        return True
+
+    def release_udp_write(self):
+        self.session_budget.memory_used -= self.udp_write_reserve
+        self.udp_write_reserve = 0
 
     def admit(self):
         cost = self.session_cost()
@@ -1184,8 +1450,15 @@ class RelayRoute(asyncio.DatagramProtocol):
         self.received_packets += 1
         self.last_received_at = int(time.time())
 
-    def error_received(self, exc):
-        self.failure(udp_error(exc, 'udp_listener_error'))
+    def socket_error(self, error, direction):
+        self.failure(udp_error(error, 'udp_listener_error' if direction == 'to_client' else 'udp_upstream_error'))
+        self.udp_write_errors[direction] += 1
+        kind = {errno.ENOBUFS: 'no_buffer', errno.ECONNREFUSED: 'refused',
+                errno.EMSGSIZE: 'message_too_large', errno.ENETUNREACH: 'unreachable',
+                errno.EHOSTUNREACH: 'unreachable'}.get(getattr(error, 'errno', None), 'other')
+        self.udp_socket_errors[kind] = self.udp_socket_errors.get(kind, 0) + 1
+
+    def error_received(self, error): self.socket_error(error, 'to_client')
 
     async def start(self):
         # Exclusive reservation; do not share a port with an existing protocol.
@@ -1209,8 +1482,11 @@ class RelayRoute(asyncio.DatagramProtocol):
                 self.server = await asyncio.start_server(self.tcp_client, sock=sock)
             else:
                 await asyncio.get_running_loop().create_datagram_endpoint(lambda: self, sock=sock)
+                self.reserve_udp_write()
                 self.track(self.expire_sessions())
         except BaseException:
+            if self.writer: self.writer.close()
+            self.release_udp_write()
             sock.close()
             self.release_buffer()
             raise
@@ -1224,6 +1500,7 @@ class RelayRoute(asyncio.DatagramProtocol):
         return self.buffer_budget.allocated(self.receive_socket)
 
     def connection_lost(self, _exc):
+        if self.writer: self.writer.close()
         self.release_buffer()
         if self.closed_future is not None and not self.closed_future.done():
             self.closed_future.set_result(None)
@@ -1361,7 +1638,19 @@ class RelayRoute(asyncio.DatagramProtocol):
 
     def connection_made(self, transport):
         self.transport = transport
+        self.writer = UDPWriteQueue(self, transport, 'to_client', self.reply_sent)
         self.closed_future = asyncio.get_running_loop().create_future()
+
+    def reply_sent(self, data, peer):
+        self.received += len(data)
+        session = self.sessions.get(peer)
+        if session and session.slot: session.slot.received += len(data)
+        self.packet_received()
+
+    def pause_writing(self): pass
+
+    def resume_writing(self):
+        if self.writer: self.writer.resume()
 
     def datagram_received(self, data, client):
         if self.closed: return
@@ -1373,15 +1662,7 @@ class RelayRoute(asyncio.DatagramProtocol):
         session = self.sessions.get(client)
         if session:
             session.touched = time.monotonic()
-            if session.transport.get_write_buffer_size() < 262144:
-                session.transport.sendto(data)
-                self.sent += len(data)
-                if session.slot: session.slot.sent += len(data)
-                self.sent_packets += 1
-                self.last_sent_at = int(time.time())
-                if session.awaiting_since is None: session.awaiting_since = time.monotonic()
-            else:
-                self.failure('udp_buffer_full', dropped=True)
+            session.writer.send(data)
         elif client in self.pending:
             if len(self.pending[client]) < 8 and sum(map(len, self.pending[client])) + len(data) <= 65536: self.pending[client].append(data)
             else: self.failure('udp_pending_full', dropped=True)
@@ -1414,12 +1695,7 @@ class RelayRoute(asyncio.DatagramProtocol):
             slot.phase = 'transferring'
             retained = True
             for data in self.pending[client]:
-                session.transport.sendto(data)
-                self.sent += len(data)
-                slot.sent += len(data)
-                self.sent_packets += 1
-                self.last_sent_at = int(time.time())
-                if session.awaiting_since is None: session.awaiting_since = time.monotonic()
+                session.writer.send(data)
         except OSError:
             self.failure('udp_session_error')
         finally:
@@ -1437,11 +1713,19 @@ class RelayRoute(asyncio.DatagramProtocol):
         now = time.monotonic()
         for client, session in list(self.sessions.items()):
             if now - session.touched > self.limits.get('udp_idle_seconds', UDP_SESSION_IDLE_TIMEOUT):
+                if session.writer: session.writer.close()
+                if self.writer: self.writer.discard(client)
                 del self.sessions[client]
-                session.transport.close()
+                # Expired UDP sessions have no stream to drain. Closing can
+                # otherwise wait indefinitely for one blocked socket datagram.
+                session.transport.abort()
 
     async def close(self):
         self.closed = True
+        if self.writer: self.writer.close()
+        for session in self.sessions.values():
+            if session.writer: session.writer.close()
+        self.release_udp_write()
         if self.server:
             self.server.close()
         if self.transport: self.transport.abort()
@@ -1483,6 +1767,16 @@ class RelayRoute(asyncio.DatagramProtocol):
                     'udp_receive_allocated_bytes': self.receive_buffer_bytes + sum(getattr(item, 'receive_buffer_bytes', 0) for item in self.sessions.values()),
                     'udp_receive_budget_bytes': self.buffer_budget.limit,
                     'udp_receive_budget_used_bytes': self.buffer_budget.used,
+                    'udp_send_queue_bytes': self.udp_write_bytes, 'udp_send_queue_peak_bytes': self.udp_write_peak,
+                    'udp_send_reserved_bytes': self.udp_write_reserve,
+                    'udp_send_drops_to_client': self.udp_write_drops['to_client'],
+                    'udp_send_drops_to_upstream': self.udp_write_drops['to_upstream'],
+                    'udp_send_expired_packets': self.udp_write_expired,
+                    'udp_send_memory_drops': self.udp_write_memory_drops,
+                    'udp_send_errors_to_client': self.udp_write_errors['to_client'],
+                    'udp_send_errors_to_upstream': self.udp_write_errors['to_upstream'],
+                    'udp_socket_error_counts': dict(self.udp_socket_errors),
+                    'udp_receive_kernel': dict(self.udp_receive_observation),
                     'return_state': return_state, 'no_return_sessions': unanswered,
                     'dropped_packets': self.dropped_packets, 'error_counts': dict(self.error_counts),
                     'last_error': self.last_error, 'last_error_at': self.last_error_at,

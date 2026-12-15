@@ -17,7 +17,10 @@ from zopfli.gzip import compress
 from release_metadata import FILES, NAMES, sha256, verify_artifacts
 
 PYTHON_FILES = ('agent.py', 'addresses.py', 'credentials.py', 'update.py')
-MAX_DELIVERY = 16*1024
+# Match the existing controller/updater archive limit. The historical 16 KiB
+# target was a download workaround, not a decoder or archive format limit.
+MAX_DELIVERY = 5*1024*1024
+MAX_MEMBER = 1024*1024
 
 # Embedded in the signed installer. It reads installed base files, never executes
 # patch containers, and validates every result before replacing staged sources.
@@ -159,6 +162,8 @@ def build(folder, output, plan, bases):
     if original['install.sh'].count(marker) != 1: raise ValueError('Installer preflight boundary changed')
     shim = b"\npython3 - \"${SOURCE}\" \"${LIB}\" <<'PY_COMPACT'\n"+RESTORE.encode()+b'\nPY_COMPACT\n'
     compact['install.sh'] = original['install.sh'].replace(marker, shim+marker, 1)
+    if any(len(body) > MAX_MEMBER for body in compact.values()):
+        raise ValueError('Compatibility delivery member exceeds the updater expansion limit')
     output.mkdir(parents=True, exist_ok=True)
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw,mode='w') as archive:
@@ -168,7 +173,7 @@ def build(folder, output, plan, bases):
     # Build-only compressor; the result remains ordinary gzip for old workers.
     (output/NAMES[0]).write_bytes(compress(raw.getvalue(),numiterations=30))
     if (output/NAMES[0]).stat().st_size > MAX_DELIVERY:
-        raise ValueError('Compatibility delivery exceeds the verified 16 KiB network budget: '+str((output/NAMES[0]).stat().st_size))
+        raise ValueError('Compatibility delivery exceeds the 5 MiB updater archive limit: '+str((output/NAMES[0]).stat().st_size))
     metadata=json.loads((folder/NAMES[1]).read_text(encoding='utf-8'))
     metadata.update(canonical_digest=metadata['digest'], digest=sha256(output/NAMES[0]),delivery_format='delta-v1')
     (output/NAMES[1]).write_text(json.dumps(metadata,indent=2)+'\n',encoding='utf-8')

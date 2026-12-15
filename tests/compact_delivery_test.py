@@ -13,6 +13,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from delivery_http import controller
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
@@ -26,6 +27,12 @@ class CompactDeliveryTests(unittest.TestCase):
         self.folder=Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo=self.folder/'repo';source=self.repo/'protocol-images/relay-agent';source.mkdir(parents=True)
         for name in delta.FILES:shutil.copyfile(ROOT/'protocol-images/relay-agent'/name,source/name)
+        # A valid canonical fixture whose delivery is always larger than 16 KiB,
+        # independently of the size of the production runtime's next change.
+        manifest_path = source/'manifest.json'
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest['description'] = ''.join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(400))
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
         def git(*args):return subprocess.check_output(['git',*args],cwd=self.repo,text=True).strip()
         git('init','--quiet');git('add','.')
         git('-c','user.name=Compact test','-c','user.email=test@example.invalid','commit','--quiet','-m','fixture')
@@ -58,8 +65,9 @@ class CompactDeliveryTests(unittest.TestCase):
         for name,body in base.items():(library/name).write_bytes(body)
         return source,library
 
-    def test_all_supported_bases_reconstruct_the_exact_full_runtime_below_network_budget(self):
-        self.assertLessEqual((self.compact/delta.NAMES[0]).stat().st_size,16*1024)
+    def test_all_supported_bases_reconstruct_large_delivery_within_updater_limits(self):
+        self.assertGreater((self.compact/delta.NAMES[0]).stat().st_size,16*1024)
+        self.assertLessEqual((self.compact/delta.NAMES[0]).stat().st_size,5*1024*1024)
         for index,base in enumerate(self.bases+[{name:self.original[name] for name in delta.PYTHON_FILES}]):
             source,library=self.stage(base,index)
             # Execute exactly the signed installer preflight, without installing services.
@@ -88,6 +96,14 @@ class CompactDeliveryTests(unittest.TestCase):
         self.assertNotEqual(result.returncode,0)
         for name in delta.PYTHON_FILES:self.assertEqual((source/name).read_bytes(),self.containers[name])
         for name,body in base.items():self.assertEqual((library/name).read_bytes(),body)
+
+    def test_updater_archive_and_expansion_limits_remain_enforced(self):
+        with patch.object(delta, 'compress', return_value=bytes(5*1024*1024+1)):
+            with self.assertRaisesRegex(ValueError, 'archive limit'):
+                delta.build(self.full, self.folder/'too-large', self.plan, self.bases)
+        with patch.object(delta, 'carrier', return_value=bytes(1024*1024+1)):
+            with self.assertRaisesRegex(ValueError, 'member'):
+                delta.build(self.full, self.folder/'too-expanded', self.plan, self.bases)
 
     @unittest.skipUnless(shutil.which('openssl') and shutil.which('bash'),'OpenSSL and bash required')
     def test_existing_bridge_worker_accepts_compact_package_and_reconstructs_full_verified_code(self):
@@ -128,11 +144,12 @@ class CompactDeliveryTests(unittest.TestCase):
             stack.enter_context(patch.object(worker.os,'chown',create=True))
             stack.enter_context(patch.object(worker,'open',side_effect=lambda path,*args,**kw:open(self.folder/'lock' if str(path).startswith('/run/lock/') else path,*args,**kw),create=True))
             stack.enter_context(patch.dict(sys.modules,{'fcntl':SimpleNamespace(flock=lambda *_:None,LOCK_EX=2,LOCK_NB=4)}))
-            stack.enter_context(patch.object(worker,'panel_source',return_value={'url':'https://controller.example/relay-agent/releases'}))
-            stack.enter_context(patch.object(worker,'panel_fetch',side_effect=[envelope,(self.compact/delta.NAMES[0]).read_bytes()]))
+            source, requests = stack.enter_context(controller((self.compact/delta.NAMES[0]).read_bytes(), envelope))
+            stack.enter_context(patch.object(worker,'panel_source',return_value=source))
             stack.enter_context(patch.object(worker.subprocess,'run',side_effect=run))
             worker.main()
         self.assertEqual(len(installs),1)
+        self.assertEqual(requests, [None])  # The old 1.6.9 reader downloads the full archive.
         self.assertEqual(json.loads((config/'installed-release.json').read_text())['version'],self.plan['version'].removeprefix('v'))
 
 

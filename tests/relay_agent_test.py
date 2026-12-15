@@ -207,16 +207,24 @@ class ValidationTests(unittest.TestCase):
 
     def test_udp_overload_is_counted_without_recording_payload_or_client_address(self):
         from types import SimpleNamespace
-        route = relay.RelayRoute({'id': 'test', 'transport': 'udp'})
-        route.sessions[('127.0.0.1', 1234)] = SimpleNamespace(touched=0, transport=SimpleNamespace(get_write_buffer_size=lambda: 262144))
-        route.datagram_received(b'private-payload', ('127.0.0.1', 1234))
-        route.error_received(OSError('secret operating system detail'))
-        status = route.status()
-        self.assertEqual(status['errors'], 2)
-        self.assertEqual(status['diagnostics']['dropped_packets'], 1)
-        self.assertEqual(status['diagnostics']['error_counts'], {'udp_buffer_full': 1, 'udp_listener_error': 1})
-        self.assertNotIn('private-payload', json.dumps(status))
-        self.assertNotIn('secret operating', json.dumps(status))
+        async def congested():
+            route = relay.RelayRoute({'id': 'test', 'transport': 'udp'})
+            transport = SimpleNamespace(get_write_buffer_size=lambda: 1, set_write_buffer_limits=lambda **kw: None)
+            sender = relay.UDPWriteQueue(route, transport, 'to_upstream')
+            route.sessions[('127.0.0.1', 1234)] = SimpleNamespace(touched=0, writer=sender)
+            try:
+                for _ in range(100): route.datagram_received(b'private-payload' * 100, ('127.0.0.1', 1234))
+                route.error_received(OSError('secret operating system detail'))
+                status = route.status()
+                drops = status['diagnostics']['dropped_packets']
+                self.assertGreater(drops, 0)
+                self.assertEqual(status['errors'], drops + 1)
+                self.assertEqual(status['diagnostics']['error_counts'], {'udp_buffer_full': drops, 'udp_listener_error': 1})
+                self.assertEqual(status['diagnostics']['udp_send_drops_to_upstream'], drops)
+                self.assertNotIn('private-payload', json.dumps(status))
+                self.assertNotIn('secret operating', json.dumps(status))
+            finally: sender.close()
+        asyncio.run(congested())
 
     def test_inventory_collects_transport_names_but_not_panel_hostname_or_web_aliases(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -761,7 +769,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(relay, 'MAX_SESSIONS', 2), patch.object(route, 'track') as track:
             route.datagram_received(b'request', client)
             track.call_args.args[0].close()
-        stale.transport.close.assert_called_once()
+        stale.transport.abort.assert_called_once()
         active.transport.close.assert_not_called()
         self.assertIn(('127.0.0.1', 2), route.sessions)
         self.assertIn(client, route.pending)

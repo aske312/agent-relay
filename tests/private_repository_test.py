@@ -32,7 +32,7 @@ class PrivateRepositoryTests(unittest.TestCase):
         bash='C:/Program Files/Git/bin/bash.exe' if os.name=='nt' else shutil.which('bash')
         if not bash or not Path(bash).exists(): self.skipTest('Requires Bash')
         for name in ('install.sh','scripts/install-agent.sh'):
-            result=subprocess.run([bash,str(ROOT/name),'--version'],capture_output=True,text=True)
+            result=subprocess.run([bash,str(ROOT/name),'--version'],env={**os.environ,'VPS_CONTROL_BRANCH':'agent'},capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(result.stdout.strip(),version)
 
@@ -59,13 +59,16 @@ class PrivateRepositoryTests(unittest.TestCase):
         if not bash or not Path(bash).exists(): self.skipTest('Requires Bash')
         runtime = ROOT/'.runtime'; runtime.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=runtime) as folder:
+            # The fixture owns its source branch; do not inherit an arbitrary
+            # feature branch from the developer's surrounding worktree.
+            subprocess.run(['git', 'init', '--quiet', '-b', 'test-agent', folder], check=True)
             script = Path(folder)/'channel.sh'
             manifest = Path(folder)/'protocol-images/relay-agent/manifest.json'
             manifest.parent.mkdir(parents=True)
             shutil.copyfile(ROOT/'protocol-images/relay-agent/manifest.json',manifest)
             prefix = (ROOT/'install.sh').read_text().split('WORK_DIR=""', 1)[0]
             script.write_text(prefix+'printf "%s|%s\\n" "$BRANCH" "$VPS_CONTROL_BRANCH"\n', newline='\n')
-            detected = subprocess.check_output(['git', 'branch', '--show-current'], cwd=ROOT, text=True).strip() or json.loads((ROOT/'protocol-images/relay-agent/manifest.json').read_text())['source_branch']
+            detected = subprocess.check_output(['git', 'branch', '--show-current'], cwd=folder, text=True).strip()
             for value, expected in [('agent','agent'), ('test-agent','test-agent'), ('pro','agent'), ('test-pro','test-agent'), ('',detected)]:
                 env = {**os.environ, 'VPS_CONTROL_BRANCH':value}
                 result = subprocess.run([bash,str(script)],env=env,capture_output=True,text=True)
