@@ -115,6 +115,47 @@ class EgressTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual([x[0][:1] for x in self.transport.writes[:2]], [b'a', b'b'])
 
+    async def test_single_peer_burst_borrows_spare_capacity_and_yields_to_new_peer(self):
+        peer = ('127.0.0.1', 1)
+        payload = b'a' * 1200
+        accepted = sum(self.sender.send(payload, peer) for _ in range(80))
+        self.assertEqual(accepted, 80)
+        self.assertEqual(self.route.dropped_packets, 0)
+        self.assertLessEqual(self.route.udp_write_bytes,
+                             relay.UDP_WRITE_LIMIT - relay.UDP_WRITE_PEER_LIMIT)
+        # A newly queued peer keeps its turn even while the old peer is above
+        # its ordinary allowance; further borrowing stops under contention.
+        self.assertTrue(self.sender.send(b'b', ('127.0.0.1', 2)))
+        self.assertFalse(self.sender.send(payload, peer))
+        self.assertEqual(self.route.status()['diagnostics']['udp_send_drop_reasons']['peer_limit'], 1)
+        self.transport.buffer = 0
+        self.sender.resume()
+        for _ in range(5): await asyncio.sleep(0)
+        self.assertEqual([x[0][:1] for x in self.transport.writes[:2]], [b'a', b'b'])
+        self.assertEqual(len(self.transport.writes), 81)
+        self.assertEqual(self.route.udp_write_bytes, 0)
+
+    async def test_borrowing_is_shared_by_both_directions_and_recovers_after_overload(self):
+        upstream = relay.UDPWriteQueue(self.route, SocketTransport(), 'to_upstream', clock=lambda: self.now)
+        try:
+            accepted = sum(upstream.send(b'u' * 1200) for _ in range(80))
+            self.assertEqual(accepted, 80)
+            # The other direction still gets an ordinary share. Long bursts
+            # remain bounded including metadata and report their actual cause.
+            for peer in range(1000): self.sender.send(b'd' * 1200, peer)
+            self.assertLessEqual(self.route.udp_write_bytes, relay.UDP_WRITE_LIMIT)
+            self.assertGreater(self.route.udp_write_drop_reasons['route_limit'], 0)
+            self.now += relay.UDP_WRITE_SECONDS + .001
+            self.sender.flush(); upstream.flush()
+            self.assertEqual(self.route.udp_write_bytes, 0)
+            self.assertGreater(self.route.udp_write_drop_reasons['expired'], 0)
+            self.assertEqual(sum(self.route.udp_write_drop_reasons.values()),
+                             sum(self.route.udp_write_drops.values()))
+            upstream.transport.buffer = 0
+            self.assertTrue(upstream.send(b'fresh'))
+            self.assertEqual(upstream.transport.writes[-1][0], b'fresh')
+        finally: upstream.close()
+
     async def test_releasing_a_full_queue_yields_to_other_event_loop_work(self):
         for peer in range(120): self.sender.send(b'payload', peer)
         self.transport.buffer = 0

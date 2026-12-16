@@ -1179,8 +1179,10 @@ class UDPWriteQueue:
         self.route.udp_write_bytes -= cost
         self.route.session_budget.memory_used -= cost
 
-    def drop(self, *, expired=False, memory=False):
+    def drop(self, reason='peer_limit', *, expired=False, memory=False):
+        reason = 'expired' if expired else 'memory_limit' if memory else reason
         self.route.failure('udp_buffer_full', dropped=True)
+        self.route.udp_write_drop_reasons[reason] += 1
         self.route.udp_write_drops[self.direction] += 1
         self.route.udp_write_expired += int(expired)
         self.route.udp_write_memory_drops += int(memory)
@@ -1195,9 +1197,15 @@ class UDPWriteQueue:
             self.write(data, peer, cost, prepaid=True)
             return True
         if self.next_expiry is not None: self.expire()
-        if (self.sizes.get(peer, 0) + len(data) > UDP_WRITE_PEER_LIMIT
-                or self.route.udp_write_bytes + cost > UDP_WRITE_LIMIT):
-            self.drop(); return False
+        projected = self.route.udp_write_bytes + cost
+        if projected > UDP_WRITE_LIMIT:
+            self.drop('route_limit'); return False
+        if self.sizes.get(peer, 0) + len(data) > UDP_WRITE_PEER_LIMIT:
+            # A sole queued peer can borrow idle route capacity for a burst.
+            # Keep one ordinary share free for another peer/direction, and
+            # stop borrowing as soon as another recipient is waiting.
+            if len(self.queues) > 1 or projected > UDP_WRITE_LIMIT - UDP_WRITE_PEER_LIMIT:
+                self.drop(); return False
         pool = self.route.session_budget
         if (pool.memory_limit is not None and pool.memory_used + cost + getattr(pool.udp_buffers, 'used', 0) > pool.memory_limit
                 or not pool.pressure.fits(cost)):
@@ -1405,6 +1413,7 @@ class RelayRoute(asyncio.DatagramProtocol):
         self.udp_write_reserve = 0
         self.udp_write_loan = False
         self.udp_write_drops = {'to_client': 0, 'to_upstream': 0}
+        self.udp_write_drop_reasons = dict.fromkeys(('peer_limit', 'route_limit', 'memory_limit', 'expired'), 0)
         self.udp_write_expired = self.udp_write_memory_drops = 0
         self.udp_write_errors = {'to_client': 0, 'to_upstream': 0}
         self.udp_socket_errors = {}
@@ -1431,6 +1440,7 @@ class RelayRoute(asyncio.DatagramProtocol):
             self.statistics_since = int(time.time())
             self.udp_write_peak = self.udp_write_bytes
             self.udp_write_drops = {'to_client': 0, 'to_upstream': 0}
+            self.udp_write_drop_reasons = dict.fromkeys(('peer_limit', 'route_limit', 'memory_limit', 'expired'), 0)
             self.udp_write_expired = self.udp_write_memory_drops = 0
             self.udp_write_errors = {'to_client': 0, 'to_upstream': 0}
             self.udp_socket_errors = {}
@@ -1795,6 +1805,7 @@ class RelayRoute(asyncio.DatagramProtocol):
                     'udp_send_reserved_bytes': self.udp_write_reserve,
                     'udp_send_drops_to_client': self.udp_write_drops['to_client'],
                     'udp_send_drops_to_upstream': self.udp_write_drops['to_upstream'],
+                    'udp_send_drop_reasons': dict(self.udp_write_drop_reasons),
                     'udp_send_expired_packets': self.udp_write_expired,
                     'udp_send_memory_drops': self.udp_write_memory_drops,
                     'udp_send_errors_to_client': self.udp_write_errors['to_client'],
