@@ -398,7 +398,10 @@ class EgressTests(unittest.IsolatedAsyncioTestCase):
             def pause_writing(self): pass
         transport, protocol = await asyncio.get_running_loop().create_datagram_endpoint(Protocol, sock=left)
         try:
-            for number in range(40):
+            # Exceed the ordinary 64 KiB peer allowance while the socket is
+            # blocked, exercising spare-capacity borrowing on a real transport.
+            count = 80
+            for number in range(count):
                 self.assertTrue(protocol.writer.send(number.to_bytes(4, 'big') + bytes(1196)))
             self.assertGreater(transport.get_write_buffer_size(), 0)
             # Python 3.13 also accounts for the eight-byte datagram header.
@@ -406,10 +409,10 @@ class EgressTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(transport.get_write_buffer_size(), 1208)
             self.assertGreater(route.udp_write_bytes, 0)
             received = []
-            for _ in range(40):
+            for _ in range(count):
                 data = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(right, 2048), .5)
                 received.append(int.from_bytes(data[:4], 'big'))
-            self.assertEqual(received, list(range(40)))
+            self.assertEqual(received, list(range(count)))
             self.assertEqual(route.udp_write_bytes, 0)
             self.assertEqual(route.errors, 0)
         finally:
